@@ -403,7 +403,6 @@ impl H2Transport {
             inner: connected.into_stream_conn(),
             transport: Arc::clone(self),
             fragmenter: self.fragmenter,
-            pending_chunks: Vec::new(),
         }))
     }
 
@@ -528,33 +527,6 @@ struct ShapedH2Stream {
     inner: H2StreamConn,
     transport: Arc<H2Transport>,
     fragmenter: RecordFragmenter,
-    pending_chunks: Vec<Vec<u8>>,
-}
-
-impl ShapedH2Stream {
-    fn poll_drain_pending(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        while !self.pending_chunks.is_empty() {
-            match Pin::new(&mut self.inner).poll_write(cx, &self.pending_chunks[0]) {
-                Poll::Ready(Ok(0)) => {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::WriteZero,
-                        "H2 shaped write zero",
-                    )));
-                }
-                Poll::Ready(Ok(n)) => {
-                    self.transport.add_bytes_sent(n);
-                    if n >= self.pending_chunks[0].len() {
-                        self.pending_chunks.remove(0);
-                    } else {
-                        self.pending_chunks[0].drain(..n);
-                    }
-                }
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Pending => return Poll::Pending,
-            }
-        }
-        Poll::Ready(Ok(()))
-    }
 }
 
 impl Drop for ShapedH2Stream {
@@ -570,14 +542,7 @@ impl AsyncRead for ShapedH2Stream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        // Drain any remaining shaped write fragments before waiting on peer
-        // reads so request/response callers (HTTP forward, inner TLS, etc.)
-        // never deadlock when they call write_all() then read() without flush().
-        if this.poll_drain_pending(cx)?.is_pending() {
-            return Poll::Pending;
-        }
-        Pin::new(&mut this.inner).poll_read(cx, buf)
+        Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
     }
 }
 
@@ -588,33 +553,43 @@ impl AsyncWrite for ShapedH2Stream {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        if this.poll_drain_pending(cx)?.is_pending() {
-            return Poll::Pending;
-        }
-
         if this.fragmenter.enabled() && buf.len() >= 64 {
             let frags = this.fragmenter.fragment(buf);
             if frags.len() > 1 {
-                match Pin::new(&mut this.inner).poll_write(cx, frags[0]) {
-                    Poll::Ready(Ok(0)) => {
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::WriteZero,
-                            "H2 shaped initial fragment write zero",
-                        )));
-                    }
-                    Poll::Ready(Ok(n)) => {
-                        this.transport.add_bytes_sent(n);
-                        if n < frags[0].len() {
-                            this.pending_chunks.push(frags[0][n..].to_vec());
+                let mut written = 0usize;
+                for frag in frags {
+                    match Pin::new(&mut this.inner).poll_write(cx, frag) {
+                        Poll::Ready(Ok(0)) => {
+                            if written > 0 {
+                                return Poll::Ready(Ok(written));
+                            }
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::WriteZero,
+                                "H2 shaped fragment write zero",
+                            )));
                         }
-                        for f in &frags[1..] {
-                            this.pending_chunks.push((*f).to_vec());
+                        Poll::Ready(Ok(n)) => {
+                            written += n;
+                            this.transport.add_bytes_sent(n);
+                            if n < frag.len() {
+                                return Poll::Ready(Ok(written));
+                            }
                         }
-                        return Poll::Ready(Ok(buf.len()));
+                        Poll::Ready(Err(e)) => {
+                            if written > 0 {
+                                return Poll::Ready(Ok(written));
+                            }
+                            return Poll::Ready(Err(e));
+                        }
+                        Poll::Pending => {
+                            if written > 0 {
+                                return Poll::Ready(Ok(written));
+                            }
+                            return Poll::Pending;
+                        }
                     }
-                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                    Poll::Pending => return Poll::Pending,
                 }
+                return Poll::Ready(Ok(written));
             }
         }
 
@@ -628,17 +603,10 @@ impl AsyncWrite for ShapedH2Stream {
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        if this.poll_drain_pending(cx)?.is_pending() {
-            return Poll::Pending;
-        }
-        Pin::new(&mut this.inner).poll_flush(cx)
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
     }
 
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if self.as_mut().poll_flush(cx)?.is_pending() {
-            return Poll::Pending;
-        }
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let _ = CLOSE_WRITE_DRAIN_TIMEOUT;
         Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
     }
@@ -1027,6 +995,71 @@ mod tests {
         assert_eq!(echoed, payload);
 
         drop(stream);
+        drop(transport);
+        let _ = server_task.await;
+    }
+
+    #[tokio::test]
+    async fn shaped_h2_stream_split_concurrent_reader_does_not_deadlock() {
+        let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+
+        let server_task = tokio::spawn(async move {
+            let mut h2_srv = h2::server::handshake(server_io).await.unwrap();
+            let mut handlers = Vec::new();
+            while let Some(Ok((req, mut respond))) = h2_srv.accept().await {
+                handlers.push(tokio::spawn(async move {
+                    let mut recv = req.into_body();
+                    let mut send = respond
+                        .send_response(server::connect_ok_response(), false)
+                        .unwrap();
+                    let mut collected = Vec::new();
+                    while collected.len() < 517 {
+                        let chunk = recv.data().await.unwrap().unwrap();
+                        let _ = recv.flow_control().release_capacity(chunk.len());
+                        collected.extend_from_slice(&chunk);
+                    }
+                    send.send_data(Bytes::from(collected), true).unwrap();
+                }));
+            }
+            for h in handlers {
+                let _ = h.await;
+            }
+        });
+
+        let transport = H2Transport::connect_over(
+            Box::new(client_io),
+            "127.0.0.1:443",
+            "ok.ru",
+            16,
+            true,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+
+        assert!(transport.reserve_stream_slot());
+        let stream = transport.open_tcp_stream("example.com:443").await.unwrap();
+        let (mut rd, mut wr) = tokio::io::split(stream);
+
+        // Mirror netstack.rs: reader task is already parked in poll_read BEFORE
+        // the writer sends a single >=64B request without calling flush().
+        let reader_task = tokio::spawn(async move {
+            let mut echoed = vec![0u8; 517];
+            rd.read_exact(&mut echoed).await.unwrap();
+            echoed
+        });
+        tokio::task::yield_now().await;
+
+        let payload: Vec<u8> = (0..517).map(|i| (i as u8).wrapping_mul(17)).collect();
+        wr.write_all(&payload).await.unwrap();
+
+        let echoed = tokio::time::timeout(Duration::from_secs(2), reader_task)
+            .await
+            .expect("split ShapedH2Stream deadlocked when reader was parked before write_all")
+            .unwrap();
+        assert_eq!(echoed, payload);
+
+        drop(wr);
         drop(transport);
         let _ = server_task.await;
     }

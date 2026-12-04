@@ -95,15 +95,20 @@ impl FlowRegistry {
         self.active_tcp.fetch_add(1, Ordering::Relaxed);
         self.total_flows.fetch_add(1, Ordering::Relaxed);
         let gen = self.current_generation();
-        let mut rx = self.subscribe();
-        let cancel_fut = Mutex::new(Box::pin(async move {
-            let _ = rx.wait_for(|&g| g > gen).await;
+        let mut rx_rd = self.subscribe();
+        let read_cancel_fut = Mutex::new(Box::pin(async move {
+            let _ = rx_rd.wait_for(|&g| g > gen).await;
+        }) as Pin<Box<dyn Future<Output = ()> + Send>>);
+        let mut rx_wr = self.subscribe();
+        let write_cancel_fut = Mutex::new(Box::pin(async move {
+            let _ = rx_wr.wait_for(|&g| g > gen).await;
         }) as Pin<Box<dyn Future<Output = ()> + Send>>);
         Box::new(TrackedStream {
             inner,
             reg: Arc::clone(self),
             my_gen: gen,
-            cancel_fut,
+            read_cancel_fut,
+            write_cancel_fut,
         })
     }
 
@@ -125,15 +130,23 @@ struct TrackedStream {
     inner: Box<dyn AsyncStream>,
     reg: Arc<FlowRegistry>,
     my_gen: u64,
-    cancel_fut: Mutex<Pin<Box<dyn Future<Output = ()> + Send>>>,
+    read_cancel_fut: Mutex<Pin<Box<dyn Future<Output = ()> + Send>>>,
+    write_cancel_fut: Mutex<Pin<Box<dyn Future<Output = ()> + Send>>>,
 }
 
 impl TrackedStream {
-    fn poll_cancelled(&mut self, cx: &mut Context<'_>) -> bool {
+    fn poll_read_cancelled(&mut self, cx: &mut Context<'_>) -> bool {
         if self.reg.current_generation() > self.my_gen {
             return true;
         }
-        self.cancel_fut.get_mut().as_mut().poll(cx).is_ready()
+        self.read_cancel_fut.get_mut().as_mut().poll(cx).is_ready()
+    }
+
+    fn poll_write_cancelled(&mut self, cx: &mut Context<'_>) -> bool {
+        if self.reg.current_generation() > self.my_gen {
+            return true;
+        }
+        self.write_cancel_fut.get_mut().as_mut().poll(cx).is_ready()
     }
 }
 
@@ -149,7 +162,7 @@ impl AsyncRead for TrackedStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        if self.poll_cancelled(cx) {
+        if self.poll_read_cancelled(cx) {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::ConnectionAborted,
                 "flow closed",
@@ -165,7 +178,7 @@ impl AsyncWrite for TrackedStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if self.poll_cancelled(cx) {
+        if self.poll_write_cancelled(cx) {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::ConnectionAborted,
                 "flow closed",
@@ -175,7 +188,7 @@ impl AsyncWrite for TrackedStream {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if self.poll_cancelled(cx) {
+        if self.poll_write_cancelled(cx) {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::ConnectionAborted,
                 "flow closed",
@@ -340,8 +353,14 @@ impl SwitchableUpstream {
         let mut cfg = ClientConfig::from_parsed_url(&parsed.parsed_url)
             .map_err(|e| format!("h2 config: {e}"))?;
 
-        // iOS battery + 50 MiB jetsam defaults (mirroring socksstub.go:444-572).
-        cfg.h2_config = H2ClientConfig::low_memory();
+        // iOS battery + 50 MiB jetsam defaults (mirroring socksstub.go:444-572),
+        // with 2 MiB conn / 512 KiB stream / 32 KiB frame H2 windows so high-bitrate
+        // video stays smooth while keeping total RSS far below 50 MiB.
+        let mut h2_cfg = H2ClientConfig::low_memory();
+        h2_cfg.initial_connection_window_size = 2 << 20;
+        h2_cfg.initial_stream_window_size = 512 << 10;
+        h2_cfg.max_frame_size = 32 << 10;
+        cfg.h2_config = h2_cfg;
         cfg.tcp_keepalive = Some(Duration::from_secs(5 * 60));
         cfg.max_streams_per_conn = 500;
         cfg.idle_timeout = Duration::from_secs(30);

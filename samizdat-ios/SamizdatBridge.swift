@@ -239,15 +239,13 @@ final class SamizdatBridge: ObservableObject {
         }
     }
 
-    /// Swift heartbeat fires every 2 s; Go heartbeat every 5 s. If neither
-    /// has appended in 4 s while status is .connected, the extension is
-    /// in trouble — surface that immediately so it lands in the file
-    /// before the kill-flush window.
+    /// Swift heartbeat logs once every ~150 s (5 × 30 s ticks) to minimize
+    /// disk writes; flag staleness only after 180 s with no log growth.
     private func checkFileStaleness() {
         guard state == .connected else { return }
         guard !didLogFileStale else { return }
         let elapsed = Date().timeIntervalSince(lastFileGrowth)
-        if elapsed > 4 {
+        if elapsed > 180 {
             didLogFileStale = true
             appendBridgeEvent("log file stale \(Int(elapsed))s — extension suspended/throttled/dead")
         }

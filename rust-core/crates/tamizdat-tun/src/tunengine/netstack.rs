@@ -14,14 +14,15 @@ use async_trait::async_trait;
 use smoltcp::iface::{Config as IfaceConfig, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{ChecksumCapabilities, Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::tcp::{self, Socket as TcpSocket, State as TcpState};
-use smoltcp::time::Instant as SmolInstant;
+use smoltcp::time::{Duration as SmolDuration, Instant as SmolInstant};
 use smoltcp::wire::{
-    HardwareAddress, IpAddress, IpCidr, IpEndpoint, IpListenEndpoint, IpProtocol, IpVersion,
-    Ipv4Address, Ipv4Packet, Ipv4Repr, TcpPacket, UdpPacket, UdpRepr,
+    HardwareAddress, Icmpv4DstUnreachable, Icmpv4Message, Icmpv4Packet, IpAddress, IpCidr,
+    IpEndpoint, IpListenEndpoint, IpProtocol, IpVersion, Ipv4Address, Ipv4Packet, Ipv4Repr,
+    TcpPacket, UdpPacket, UdpRepr,
 };
 use tamizdat_core::telemetry::global_telemetry;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, watch, Notify};
 use tokio::task::JoinHandle;
 use tracing::debug;
 
@@ -30,7 +31,10 @@ use super::options::{FlowMetadata, NetworkKind, Options, TunDevice};
 
 const DEFAULT_TCP_BUFFER: usize = 64 * 1024;
 const DEFAULT_UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
-const DOWNSTREAM_CHAN_CAP: usize = 16;
+const DNS_UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+const TCP_SOCKET_IDLE_TIMEOUT: SmolDuration = SmolDuration::from_secs(120);
+const TCP_SOCKET_KEEPALIVE: SmolDuration = SmolDuration::from_secs(30);
+const DOWNSTREAM_CHAN_CAP: usize = 32;
 const TCP_HALF_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Bidirectional in-memory TUN device for unit/integration testing of the
@@ -231,7 +235,6 @@ struct FlowKey {
 }
 
 enum StackEvent {
-    TcpWake,
     TcpAbort { key: FlowKey },
     UdpReply { key: FlowKey, payload: Vec<u8> },
     UdpClosed { key: FlowKey },
@@ -338,6 +341,7 @@ async fn run_netstack_loop(
 
     let (ev_tx, mut ev_rx) = mpsc::channel::<StackEvent>(1024);
     let (in_tx, mut in_rx) = mpsc::channel::<Vec<u8>>(512);
+    let tcp_wake = Arc::new(Notify::new());
 
     // Reader task pumping raw IP packets from the OS/virtual TUN device.
     let reader_dev = Arc::clone(&device);
@@ -358,14 +362,15 @@ async fn run_netstack_loop(
     });
 
     let mut poll_tick = tokio::time::interval(Duration::from_millis(10));
+    poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut gc_tick = tokio::time::interval(Duration::from_secs(5));
+    gc_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
-        if stopped.load(Ordering::Acquire) {
+        if stopped.load(Ordering::Acquire) || *shutdown_rx.borrow() {
             break;
         }
         tokio::select! {
-            biased;
             _ = wait_shutdown(&mut shutdown_rx) => break,
             maybe_pkt = in_rx.recv() => {
                 let Some(pkt) = maybe_pkt else {
@@ -374,12 +379,14 @@ async fn run_netstack_loop(
                 let cfg = InboundFlowConfig {
                     dialer: &dialer,
                     ev_tx: &ev_tx,
+                    tcp_wake: &tcp_wake,
                     tcp_rx_size,
                     tcp_tx_size,
                     udp_idle_timeout,
+                    drop_quic: opts.drop_quic,
                     debug_log: opts.debug,
                 };
-                handle_inbound_packet(
+                let mut saw_new_syn = handle_inbound_packet(
                     pkt,
                     &mut phy,
                     &mut sockets,
@@ -387,17 +394,42 @@ async fn run_netstack_loop(
                     &mut udp_flows,
                     &cfg,
                 );
+                let mut batch = 1usize;
+                while !saw_new_syn && batch < 64 {
+                    match in_rx.try_recv() {
+                        Ok(next_pkt) => {
+                            saw_new_syn = handle_inbound_packet(
+                                next_pkt,
+                                &mut phy,
+                                &mut sockets,
+                                &mut tcp_flows,
+                                &mut udp_flows,
+                                &cfg,
+                            );
+                            batch += 1;
+                        }
+                        Err(_) => break,
+                    }
+                }
             }
             maybe_ev = ev_rx.recv() => {
                 if let Some(ev) = maybe_ev {
                     handle_stack_event(ev, &device, &mut sockets, &mut tcp_flows, &mut udp_flows).await;
                 }
             }
+            _ = tcp_wake.notified() => {}
             _ = poll_tick.tick() => {}
             _ = gc_tick.tick() => {
                 let now = Instant::now();
                 let before = udp_flows.len();
-                udp_flows.retain(|_, flow| now.saturating_duration_since(flow.last_active) < udp_idle_timeout);
+                udp_flows.retain(|key, flow| {
+                    let limit = if key.dst.port() == 53 {
+                        udp_idle_timeout.min(DNS_UDP_IDLE_TIMEOUT)
+                    } else {
+                        udp_idle_timeout
+                    };
+                    now.saturating_duration_since(flow.last_active) < limit
+                });
                 let evicted = before.saturating_sub(udp_flows.len());
                 if evicted > 0 {
                     global_telemetry()
@@ -551,9 +583,11 @@ async fn run_netstack_loop(
 struct InboundFlowConfig<'a> {
     dialer: &'a Arc<NativeDialer>,
     ev_tx: &'a mpsc::Sender<StackEvent>,
+    tcp_wake: &'a Arc<Notify>,
     tcp_rx_size: usize,
     tcp_tx_size: usize,
     udp_idle_timeout: Duration,
+    drop_quic: bool,
     debug_log: bool,
 }
 
@@ -564,22 +598,24 @@ fn handle_inbound_packet(
     tcp_flows: &mut HashMap<FlowKey, TcpFlowState>,
     udp_flows: &mut HashMap<FlowKey, UdpFlowState>,
     cfg: &InboundFlowConfig<'_>,
-) {
+) -> bool {
     let dialer = cfg.dialer;
     let ev_tx = cfg.ev_tx;
+    let tcp_wake = cfg.tcp_wake;
     let tcp_rx_size = cfg.tcp_rx_size;
     let tcp_tx_size = cfg.tcp_tx_size;
     let udp_idle_timeout = cfg.udp_idle_timeout;
+    let drop_quic = cfg.drop_quic;
     let debug_log = cfg.debug_log;
     let Ok(version) = IpVersion::of_packet(&pkt) else {
-        return;
+        return false;
     };
     if version != IpVersion::Ipv4 {
         // IPv6 destinations are rejected in v1 (matching Go dialer_native).
-        return;
+        return false;
     }
     let Ok(ip_pkt) = Ipv4Packet::new_checked(&pkt) else {
-        return;
+        return false;
     };
     let src_ip = IpAddr::V4(ip_pkt.src_addr());
     let dst_ip = IpAddr::V4(ip_pkt.dst_addr());
@@ -587,7 +623,7 @@ fn handle_inbound_packet(
     match ip_pkt.next_header() {
         IpProtocol::Tcp => {
             let Ok(tcp_pkt) = TcpPacket::new_checked(ip_pkt.payload()) else {
-                return;
+                return false;
             };
             let src_port = tcp_pkt.src_port();
             let dst_port = tcp_pkt.dst_port();
@@ -595,17 +631,23 @@ fn handle_inbound_packet(
                 src: SocketAddr::new(src_ip, src_port),
                 dst: SocketAddr::new(dst_ip, dst_port),
             };
+            let mut opened_new_syn = false;
             if tcp_pkt.syn() && !tcp_pkt.ack() && !tcp_flows.contains_key(&key) {
                 let rx_buf = tcp::SocketBuffer::new(vec![0u8; tcp_rx_size]);
                 let tx_buf = tcp::SocketBuffer::new(vec![0u8; tcp_tx_size]);
                 let mut sock = TcpSocket::new(rx_buf, tx_buf);
+                sock.set_nagle_enabled(false);
+                sock.set_ack_delay(None);
+                sock.set_timeout(Some(TCP_SOCKET_IDLE_TIMEOUT));
+                sock.set_keep_alive(Some(TCP_SOCKET_KEEPALIVE));
                 let listen_ep = IpListenEndpoint {
                     addr: Some(IpAddress::Ipv4(ip_pkt.dst_addr())),
                     port: dst_port,
                 };
                 if sock.listen(listen_ep).is_err() {
-                    return;
+                    return false;
                 }
+                opened_new_syn = true;
                 let handle = sockets.add(sock);
                 let (to_up_tx, mut to_up_rx) = mpsc::channel::<Vec<u8>>(128);
                 let (from_up_tx, from_up_rx) = mpsc::channel::<Vec<u8>>(DOWNSTREAM_CHAN_CAP);
@@ -637,6 +679,7 @@ fn handle_inbound_packet(
                 };
                 let dialer = Arc::clone(dialer);
                 let ev_tx = ev_tx.clone();
+                let tcp_wake = Arc::clone(tcp_wake);
                 tokio::spawn(async move {
                     let stream = tokio::select! {
                         biased;
@@ -658,20 +701,21 @@ fn handle_inbound_packet(
                     };
                     let (mut rd, mut wr) = tokio::io::split(stream);
                     let ev_tx_rd = ev_tx.clone();
+                    let wake_rd = Arc::clone(&tcp_wake);
                     let mut read_task = tokio::spawn(async move {
                         let mut buf = vec![0u8; 16 * 1024];
                         loop {
                             match rd.read(&mut buf).await {
                                 Ok(0) => {
                                     drop(from_up_tx);
-                                    let _ = ev_tx_rd.try_send(StackEvent::TcpWake);
+                                    wake_rd.notify_one();
                                     break;
                                 }
                                 Ok(n) => {
                                     if from_up_tx.send(buf[..n].to_vec()).await.is_err() {
                                         break;
                                     }
-                                    let _ = ev_tx_rd.try_send(StackEvent::TcpWake);
+                                    wake_rd.notify_one();
                                 }
                                 Err(_) => {
                                     let _ = ev_tx_rd.send(StackEvent::TcpAbort { key }).await;
@@ -691,7 +735,7 @@ fn handle_inbound_packet(
                                 let Some(chunk) = maybe_chunk else {
                                     break;
                                 };
-                                if wr.write_all(&chunk).await.is_err() {
+                                if wr.write_all(&chunk).await.is_err() || wr.flush().await.is_err() {
                                     read_task.abort();
                                     let _ = ev_tx.send(StackEvent::TcpAbort { key }).await;
                                     return;
@@ -713,13 +757,23 @@ fn handle_inbound_packet(
                 });
             }
             phy.rx_queue.push_back(pkt);
+            opened_new_syn
         }
         IpProtocol::Udp => {
             let Ok(udp_pkt) = UdpPacket::new_checked(ip_pkt.payload()) else {
-                return;
+                return false;
             };
             let src_port = udp_pkt.src_port();
             let dst_port = udp_pkt.dst_port();
+            // Local fast-reject for QUIC UDP/443: reply with ICMP Port Unreachable
+            // immediately so Cronet/URLSession fall back to TCP in 0 ms without
+            // opening an H2 stream or waiting for QUIC handshake timeout.
+            if drop_quic && dst_port == 443 {
+                if let Some(icmp) = build_ipv4_icmp_port_unreachable(&pkt) {
+                    phy.tx_queue.push_back(icmp);
+                }
+                return false;
+            }
             let payload = udp_pkt.payload().to_vec();
             let key = FlowKey {
                 src: SocketAddr::new(src_ip, src_port),
@@ -728,7 +782,7 @@ fn handle_inbound_packet(
             if let Some(flow) = udp_flows.get_mut(&key) {
                 flow.last_active = Instant::now();
                 let _ = flow.to_upstream.try_send(payload);
-                return;
+                return false;
             }
             let (to_up_tx, mut to_up_rx) = mpsc::channel::<Vec<u8>>(64);
             let _ = to_up_tx.try_send(payload);
@@ -768,6 +822,11 @@ fn handle_inbound_packet(
                     }
                 };
                 let dst_addr = meta.destination_addr();
+                let effective_udp_idle = if dst_port == 53 {
+                    udp_idle_timeout.min(DNS_UDP_IDLE_TIMEOUT)
+                } else {
+                    udp_idle_timeout
+                };
                 let mut recv_buf = vec![0u8; 65_535];
                 loop {
                     tokio::select! {
@@ -778,7 +837,7 @@ fn handle_inbound_packet(
                                 break;
                             }
                         }
-                        res = tokio::time::timeout(udp_idle_timeout, pc.recv_from(&mut recv_buf)) => {
+                        res = tokio::time::timeout(effective_udp_idle, pc.recv_from(&mut recv_buf)) => {
                             match res {
                                 Ok(Ok((n, _peer))) => {
                                     global_telemetry().bytes_target_to_client.fetch_add(n as i64, Ordering::Relaxed);
@@ -794,8 +853,9 @@ fn handle_inbound_packet(
                 let _ = pc.close().await;
                 let _ = ev_tx.send(StackEvent::UdpClosed { key }).await;
             });
+            false
         }
-        _ => {}
+        _ => false,
     }
 }
 
@@ -807,7 +867,6 @@ async fn handle_stack_event(
     udp_flows: &mut HashMap<FlowKey, UdpFlowState>,
 ) {
     match ev {
-        StackEvent::TcpWake => {}
         StackEvent::TcpAbort { key } => {
             if let Some(flow) = tcp_flows.get_mut(&key) {
                 if !flow.aborted {
@@ -847,6 +906,40 @@ async fn handle_stack_event(
             }
         }
     }
+}
+
+/// Build a checksum-valid IPv4 ICMPv4 Destination Unreachable (Port Unreachable,
+/// type=3 code=3) reply for a rejected IPv4 datagram (e.g. local QUIC UDP/443 drop).
+/// Follows RFC 792 verbatim: 8-byte ICMP header + original IPv4 header + first 8 bytes
+/// of original UDP header/payload without mutating the quoted IPv4 total_len.
+pub fn build_ipv4_icmp_port_unreachable(orig_ipv4_pkt: &[u8]) -> Option<Vec<u8>> {
+    let orig = Ipv4Packet::new_checked(orig_ipv4_pkt).ok()?;
+    let hdr_len = usize::from(orig.header_len());
+    let quote_len = orig_ipv4_pkt.len().min(hdr_len + 8);
+    if quote_len < hdr_len + 8 {
+        return None;
+    }
+    let icmp_len = 8 + quote_len;
+    let total_len = 20 + icmp_len;
+    let mut buf = vec![0u8; total_len];
+    let ip_repr = Ipv4Repr {
+        src_addr: orig.dst_addr(),
+        dst_addr: orig.src_addr(),
+        next_header: IpProtocol::Icmp,
+        payload_len: icmp_len,
+        hop_limit: 64,
+    };
+    let mut ip_pkt = Ipv4Packet::new_unchecked(&mut buf);
+    ip_repr.emit(&mut ip_pkt, &ChecksumCapabilities::default());
+    {
+        let mut icmp_pkt = Icmpv4Packet::new_unchecked(ip_pkt.payload_mut());
+        icmp_pkt.set_msg_type(Icmpv4Message::DstUnreachable);
+        icmp_pkt.set_msg_code(u8::from(Icmpv4DstUnreachable::PortUnreachable));
+        icmp_pkt.set_checksum(0);
+        icmp_pkt.data_mut()[..quote_len].copy_from_slice(&orig_ipv4_pkt[..quote_len]);
+        icmp_pkt.fill_checksum();
+    }
+    Some(buf)
 }
 
 /// Build a checksum-valid IPv4 + UDP packet using `smoltcp::wire`.
@@ -953,5 +1046,37 @@ impl ClientTestStack {
 
     pub fn tcp_mut(&mut self, handle: SocketHandle) -> &mut TcpSocket<'static> {
         self.sockets.get_mut::<TcpSocket>(handle)
+    }
+}
+
+#[cfg(test)]
+mod icmp_tests {
+    use super::*;
+
+    #[test]
+    fn build_ipv4_icmp_port_unreachable_swaps_addrs_and_sets_type3_code3() {
+        let udp = build_ipv4_udp_packet(
+            Ipv4Addr::new(198, 18, 0, 1),
+            54321,
+            Ipv4Addr::new(142, 251, 150, 119),
+            443,
+            b"quic-initial",
+        )
+        .expect("udp pkt");
+        let icmp_raw = build_ipv4_icmp_port_unreachable(&udp).expect("icmp pkt");
+        let ip = Ipv4Packet::new_checked(&icmp_raw).expect("valid ipv4");
+        assert_eq!(ip.src_addr(), Ipv4Address::new(142, 251, 150, 119));
+        assert_eq!(ip.dst_addr(), Ipv4Address::new(198, 18, 0, 1));
+        assert_eq!(ip.next_header(), IpProtocol::Icmp);
+        assert!(ip.verify_checksum());
+        let icmp = Icmpv4Packet::new_checked(ip.payload()).expect("valid icmpv4");
+        assert!(icmp.verify_checksum());
+        assert_eq!(icmp.msg_type(), Icmpv4Message::DstUnreachable);
+        assert_eq!(
+            icmp.msg_code(),
+            u8::from(Icmpv4DstUnreachable::PortUnreachable)
+        );
+        assert_eq!(&ip.payload()[4..8], &[0, 0, 0, 0]);
+        assert_eq!(icmp.data(), &udp[..28]);
     }
 }

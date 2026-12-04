@@ -322,14 +322,16 @@ impl IosCoreRuntime {
             name: tun_dev.name().to_string(),
             mtu: effective_mtu,
             debug: verbose_flow_logs(),
-            // iOS 50 MiB jetsam budget: 64 KiB TCP rx/tx windows match H2 stream backpressure.
-            tcp_receive_buffer_size: 64 * 1024,
-            tcp_send_buffer_size: 64 * 1024,
+            // iOS 50 MiB jetsam budget: 128 KiB TCP rx/tx windows keep high-bitrate
+            // video smooth while staying well inside ~25-30 MiB total RSS.
+            tcp_receive_buffer_size: 128 * 1024,
+            tcp_send_buffer_size: 128 * 1024,
             tun_ip: parsed.tun_ip.clone(),
             tun_prefix: parsed.tun_prefix,
             auto_route: false,
             dial_attempt_timeout: Duration::from_secs(5),
-            udp_idle_timeout: Duration::from_secs(120),
+            udp_idle_timeout: Duration::from_secs(30),
+            drop_quic: true,
             drop_private_destinations: false,
             ..TunOptions::default()
         };

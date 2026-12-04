@@ -582,6 +582,7 @@ mod darwin_impl {
 
         async fn write_packet(&self, pkt: &[u8]) -> io::Result<usize> {
             let mut close_rx = self.close_tx.subscribe();
+            let mut enobufs_retries = 0u8;
             loop {
                 if self.closed.load(Ordering::Acquire) {
                     return Err(io::Error::new(io::ErrorKind::BrokenPipe, "utun closed"));
@@ -599,6 +600,16 @@ mod darwin_impl {
                             self.counters.record_rx(n);
                         }
                         return Ok(n);
+                    }
+                    Ok(Err(e)) if e.raw_os_error() == Some(libc::ENOBUFS) => {
+                        // Darwin utun returns ENOBUFS under burst backpressure;
+                        // yield briefly and retry instead of dropping the packet queue.
+                        if enobufs_retries >= 8 {
+                            return Ok(0);
+                        }
+                        enobufs_retries += 1;
+                        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                        continue;
                     }
                     Ok(Err(e)) => return Err(e),
                     Err(_would_block) => continue,

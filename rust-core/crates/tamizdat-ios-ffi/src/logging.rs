@@ -71,7 +71,7 @@ pub fn append_log(msg: &str) {
     if trimmed.is_empty() {
         return;
     }
-    let line = format!("{} {trimmed}", format_utc_hms_millis());
+    let line = format!("{} {trimmed}", format_local_hms_millis());
     let mut g = state().lock();
     if g.ring.len() >= LOG_RING_CAP {
         g.ring.pop_front();
@@ -95,15 +95,27 @@ pub fn snapshot_logs() -> Vec<String> {
     state().lock().ring.iter().cloned().collect()
 }
 
-fn format_utc_hms_millis() -> String {
+fn format_local_hms_millis() -> String {
     let dur = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
+    let millis = dur.subsec_millis();
+    #[cfg(unix)]
+    {
+        let secs = dur.as_secs() as libc::time_t;
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        let res = unsafe { libc::localtime_r(&secs, &mut tm) };
+        if !res.is_null() {
+            return format!(
+                "{:02}:{:02}:{:02}.{millis:03}",
+                tm.tm_hour, tm.tm_min, tm.tm_sec
+            );
+        }
+    }
     let total_secs = dur.as_secs() % 86_400;
     let hours = total_secs / 3_600;
     let mins = (total_secs % 3_600) / 60;
     let secs = total_secs % 60;
-    let millis = dur.subsec_millis();
     format!("{hours:02}:{mins:02}:{secs:02}.{millis:03}")
 }
 

@@ -1113,8 +1113,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
             self.hbTick += 1
             if nuclearFired || (self.hbTick % 5) == 0 {
+                let tunKind = self.usingCallbackFlow ? "cb" : "utun"
                 self.appendExtLog(String(
-                    format: "info: hb avail=%lldKB rust.rss=%lldKB flows=tcp:%d/udp:%d pkts.delta in=%lld out=%lld",
+                    format: "info: hb tun=%@ avail=%lldKB rust.rss=%lldKB flows=tcp:%d/udp:%d pkts.delta in=%lld out=%lld",
+                    tunKind,
                     Int64(availKB),
                     rssKB,
                     tcpFlows, udpFlows,
