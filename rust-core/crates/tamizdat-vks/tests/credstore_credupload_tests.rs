@@ -354,6 +354,13 @@ async fn credupload_in_tunnel_interceptor_roundtrip_telemost_auto_replenish() {
         creds.cookie_header("telemost"),
         "Session_id=3:1700.5|912050049.sig"
     );
+    // Remaining pool rooms replenish asynchronously in the background after HTTP 200.
+    for _ in 0..40 {
+        if pool.size() >= 3 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
     assert_eq!(
         pool.rooms(),
         vec![
@@ -364,7 +371,158 @@ async fn credupload_in_tunnel_interceptor_roundtrip_telemost_auto_replenish() {
     );
     assert!(!creds.login_required().contains(&"telemost".to_owned()));
 
+    // 4. Failed upload when valid cookies ALREADY exist must NOT flip login_required=true!
+    assert!(run_upload("telemost", "Session_id=bad_no_pipe")
+        .await
+        .is_err());
+    assert!(
+        !creds.login_required().contains(&"telemost".to_owned()),
+        "existing valid cookies must keep login_required=false"
+    );
+
     tm_task.abort();
+}
+
+#[test]
+fn yandex_refresh_rejects_deleted_empty_and_expired_cookies_and_parses_single_digit_utc_date() {
+    use tamizdat_vks::credstore::{is_deleted_set_cookie, parse_http_date_unix};
+
+    assert!(parse_http_date_unix("Thu, 1 Jan 1970 00:00:00 UTC").is_some());
+    assert!(parse_http_date_unix("Mon, 5-Oct-2026 07:28:00 GMT").is_some());
+    assert!(is_deleted_set_cookie(
+        "Session_id=; Domain=.yandex.ru; Expires=Thu, 01 Jan 1970 00:00:00 GMT"
+    ));
+    assert!(is_deleted_set_cookie(
+        "Session_id=deleted; Domain=.yandex.ru; Max-Age=0"
+    ));
+    assert!(!is_deleted_set_cookie(
+        "Session_id=3:1700.5|912050049.alive; Domain=.yandex.ru; Expires=Tue, 19 Jan 2038 03:14:07 GMT"
+    ));
+
+    // 302 with deletion Set-Cookie must return LoginRequired instead of overwriting valid cookies
+    let deleted_res = classify_yandex_refresh_response(
+        302,
+        Some("https://telemost.yandex.ru/"),
+        vec!["Session_id=; Domain=.yandex.ru; Expires=Thu, 01 Jan 1970 00:00:00 GMT".to_owned()],
+    );
+    assert!(matches!(
+        deleted_res,
+        Err(ProviderCredError::LoginRequired(_))
+    ));
+
+    // 200 with Max-Age=0 deleted cookie must also return LoginRequired
+    let deleted_200 = classify_yandex_refresh_response(
+        200,
+        None,
+        vec!["Session_id=deleted; Max-Age=0".to_owned()],
+    );
+    assert!(matches!(
+        deleted_200,
+        Err(ProviderCredError::LoginRequired(_))
+    ));
+
+    // Existing stored cookies must never be wiped by merge_cookies if a deleted Set-Cookie slips in
+    let store = CredStore::new();
+    store
+        .replace("telemost", "Session_id=3:1700.5|912050049.alive")
+        .expect("replace");
+    let merged = store
+        .merge_cookies(
+            "telemost",
+            &["Session_id=; Expires=Thu, 01 Jan 1970 00:00:00 GMT".to_owned()],
+        )
+        .expect("merge");
+    assert_eq!(merged, "Session_id=3:1700.5|912050049.alive");
+}
+
+#[tokio::test]
+async fn create_telemost_room_without_uid_returns_login_required() {
+    use tamizdat_vks::telemost_rooms::create_telemost_room;
+    let res = create_telemost_room("yandexuid=12345", None).await;
+    assert!(matches!(res, Err(ProviderCredError::LoginRequired(_))));
+}
+
+#[tokio::test]
+async fn credupload_responds_immediately_and_replenishes_pool_in_background() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let seq = Arc::new(AtomicUsize::new(0));
+    let seq_srv = Arc::clone(&seq);
+
+    let srv_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let seq_c = Arc::clone(&seq_srv);
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(move |_req| {
+                    let seq_i = Arc::clone(&seq_c);
+                    async move {
+                        let n = seq_i.fetch_add(1, Ordering::SeqCst) + 1;
+                        if n > 1 {
+                            // Slow down 2nd/3rd pool replenishment rooms to prove HTTP 200 did not block
+                            tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                        }
+                        let body = format!(r#"{{"uri":"https://telemost.yandex.ru/j/bg-room-{n}"}}"#);
+                        Ok::<_, std::convert::Infallible>(
+                            Response::builder()
+                                .status(StatusCode::CREATED)
+                                .body(Full::new(Bytes::from(body)))
+                                .expect("resp"),
+                        )
+                    }
+                });
+                let _ = http1::Builder::new().serve_connection(io, svc).await;
+            });
+        }
+    });
+
+    let creds = Arc::new(CredStore::new());
+    let pool = Arc::new(TelemostPool::new(None));
+    let interceptor = Arc::new(
+        CredsUploadHandler::new(Arc::clone(&creds), Some(Arc::clone(&pool)))
+            .with_target_pool_size(3)
+            .with_validation_url(Some(format!("http://{addr}"))),
+    );
+
+    let (client_end, server_end) = tokio::io::duplex(32 * 1024);
+    let ic = Arc::clone(&interceptor);
+    let h_srv = tokio::spawn(async move {
+        ic.serve(Box::new(server_end) as Box<dyn AsyncStream>).await
+    });
+
+    let started = std::time::Instant::now();
+    upload_provider_credentials(
+        |_authority| Box::pin(async move { Ok(Box::new(client_end) as Box<dyn AsyncStream>) }),
+        "telemost",
+        "Session_id=3:1700.5|912050049.fast",
+    )
+    .await
+    .expect("fast upload must succeed");
+    let elapsed = started.elapsed();
+    let _ = h_srv.await;
+
+    assert!(
+        elapsed < std::time::Duration::from_millis(300),
+        "upload HTTP 200 blocked on pool replenishment ({elapsed:?})"
+    );
+    assert_eq!(
+        creds.cookie_header("telemost"),
+        "Session_id=3:1700.5|912050049.fast"
+    );
+    assert_eq!(pool.size(), 1, "first room already added before HTTP 200");
+
+    // Background replenishment finishes filling up to target_pool_size=3
+    for _ in 0..40 {
+        if pool.size() >= 3 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    }
+    assert_eq!(pool.size(), 3);
+    srv_task.abort();
 }
 
 #[tokio::test]

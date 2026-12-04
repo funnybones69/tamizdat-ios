@@ -547,7 +547,10 @@ impl Registry {
             }
         }
 
-        // Phase 3: construct balancers against the final base graph.
+        // Phase 3: construct balancers against the final base graph, reusing an
+        // existing `BalancerDialer` when its config_key AND all referenced member
+        // `TrackedDialer` instances are unchanged (preserving live cooldowns,
+        // high-RTT hysteresis, and round-robin counters across unrelated SIGHUPs).
         for row in balancers {
             let uri = row.uri.as_deref().unwrap_or("");
             let cfg = parse_balancer_config(uri).map_err(|e| {
@@ -556,7 +559,23 @@ impl Registry {
             let bd = BalancerDialer::new(row.tag.clone(), cfg, &next).map_err(|e| {
                 RegistryError::Config(format!("balancer outbound {:?}: {e}", row.tag))
             })?;
-            next.insert(row.tag.clone(), TrackedDialer::new(row.tag, Arc::new(bd)));
+            let all_members_reused = bd.member_tags().iter().all(|m| reuse.contains_key(m));
+            let new_key = bd.config_key();
+            let reused_balancer = if all_members_reused {
+                let guard = self.inner.read();
+                guard
+                    .by_tag
+                    .get(&row.tag)
+                    .filter(|old_td| old_td.config_key() == new_key)
+                    .cloned()
+            } else {
+                None
+            };
+            if let Some(old_td) = reused_balancer {
+                next.insert(row.tag.clone(), old_td);
+            } else {
+                next.insert(row.tag.clone(), TrackedDialer::new(row.tag, Arc::new(bd)));
+            }
         }
 
         if !next.contains_key("direct") {

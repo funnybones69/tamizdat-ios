@@ -25,7 +25,7 @@ use tamizdat_vks::credupload::upload_provider_credentials;
 use tamizdat_vks::nativeconn::shutdown_native_sessions;
 
 use crate::config::{parse_start_config, UpstreamMode};
-use crate::logging::{append_log, verbose_flow_logs};
+use crate::logging::{append_log, init_tracing_subscriber, verbose_flow_logs};
 use crate::ping::{PingProber, RewireCallback};
 use crate::probe::{probe_direct, run_whitelist_probe_cycle_json};
 use crate::upstream::SwitchableUpstream;
@@ -176,6 +176,7 @@ pub fn global_runtime() -> &'static IosCoreRuntime {
 
 impl IosCoreRuntime {
     fn new() -> Self {
+        init_tracing_subscriber();
         let tokio_rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(3)
             .thread_stack_size(512 * 1024)
@@ -321,6 +322,8 @@ impl IosCoreRuntime {
             tun_prefix: parsed.tun_prefix,
             auto_route: false,
             dial_attempt_timeout: Duration::from_secs(5),
+            dial_concurrency: 32,
+            dial_active_concurrency: 128,
             udp_idle_timeout: Duration::from_secs(30),
             drop_quic: true,
             drop_private_destinations: false,
@@ -594,13 +597,18 @@ impl IosCoreRuntime {
     }
 }
 
-/// Best-effort current process resident memory (RSS) in bytes for jetsam telemetry.
+/// Best-effort current process memory footprint in bytes for jetsam telemetry.
+///
+/// On iOS/macOS queries Mach `task_info(TASK_VM_INFO)` for `task_vm_info.phys_footprint`
+/// (live physical footprint used by Apple's jetsam watchdog), falling back to
+/// `rusage.ru_maxrss` only if the Mach call fails.
 fn current_process_rss_bytes() -> u64 {
     #[cfg(any(target_os = "ios", target_os = "macos"))]
     {
-        // `rusage.ru_maxrss` is in bytes on Darwin (unlike Linux where it is KiB).
-        // Gives a zero-unsafe-mach-header portable peak RSS floor; if `task_info` is
-        // desired later it can be layered on top cleanly.
+        if let Some(footprint) = darwin_phys_footprint_bytes() {
+            return footprint;
+        }
+        // Fallback: `rusage.ru_maxrss` is in bytes on Darwin (monotonic peak).
         let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
         // SAFETY: valid mutable `rusage` pointer passed to `getrusage(RUSAGE_SELF)`.
         if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) } == 0 {
@@ -626,5 +634,65 @@ fn current_process_rss_bytes() -> u64 {
     #[cfg(not(any(target_os = "ios", target_os = "macos", target_os = "linux")))]
     {
         0
+    }
+}
+
+#[cfg(any(target_os = "ios", target_os = "macos"))]
+fn darwin_phys_footprint_bytes() -> Option<u64> {
+    // Matches Apple XNU `<mach/task_info.h>` `TASK_VM_INFO` / `struct task_vm_info`
+    // prefix through revision 1 (`TASK_VM_INFO_REV1_COUNT` = 38 `integer_t` words = 152 bytes).
+    // Fields 0..16 are `u64 + i32 + i32`, followed by 17 `u64` fields, so natural C
+    // alignment and `#pragma pack(4)` produce identical offsets on 64-bit Darwin.
+    const TASK_VM_INFO: libc::task_flavor_t = 22;
+
+    #[repr(C)]
+    struct TaskVmInfoRev1 {
+        virtual_size: libc::mach_vm_size_t,
+        region_count: libc::integer_t,
+        page_size: libc::integer_t,
+        resident_size: libc::mach_vm_size_t,
+        resident_size_peak: libc::mach_vm_size_t,
+        device: libc::mach_vm_size_t,
+        device_peak: libc::mach_vm_size_t,
+        internal: libc::mach_vm_size_t,
+        internal_peak: libc::mach_vm_size_t,
+        external: libc::mach_vm_size_t,
+        external_peak: libc::mach_vm_size_t,
+        reusable: libc::mach_vm_size_t,
+        reusable_peak: libc::mach_vm_size_t,
+        purgeable_volatile_pmap: libc::mach_vm_size_t,
+        purgeable_volatile_resident: libc::mach_vm_size_t,
+        purgeable_volatile_virtual: libc::mach_vm_size_t,
+        compressed: libc::mach_vm_size_t,
+        compressed_peak: libc::mach_vm_size_t,
+        compressed_lifetime: libc::mach_vm_size_t,
+        phys_footprint: libc::mach_vm_size_t,
+    }
+
+    const _: () = assert!(std::mem::size_of::<TaskVmInfoRev1>() == 152);
+    const TASK_VM_INFO_REV1_COUNT: libc::mach_msg_type_number_t =
+        (std::mem::size_of::<TaskVmInfoRev1>() / std::mem::size_of::<libc::integer_t>())
+            as libc::mach_msg_type_number_t;
+
+    extern "C" {
+        static mach_task_self_: libc::mach_port_t;
+    }
+
+    let mut info: TaskVmInfoRev1 = unsafe { std::mem::zeroed() };
+    let mut count = TASK_VM_INFO_REV1_COUNT;
+    // SAFETY: `info` is a valid zero-initialized `TaskVmInfoRev1` buffer whose size in
+    // `integer_t` units matches `count`, and `mach_task_self_` is the current task port.
+    let kr = unsafe {
+        libc::task_info(
+            mach_task_self_,
+            TASK_VM_INFO,
+            (&mut info as *mut TaskVmInfoRev1).cast::<libc::integer_t>(),
+            &mut count,
+        )
+    };
+    if kr == libc::KERN_SUCCESS && count >= TASK_VM_INFO_REV1_COUNT && info.phys_footprint > 0 {
+        Some(info.phys_footprint)
+    } else {
+        None
     }
 }

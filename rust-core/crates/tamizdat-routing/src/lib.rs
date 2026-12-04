@@ -12,9 +12,10 @@ pub mod sniff;
 
 pub use geo_dat::{
     collect_geo_dat_paths, curated_geoip_cidrs, curated_geosite_rules, encode_geoip_list,
-    encode_geosite_list, parse_geoip_list, parse_geosite_list, split_geo_urls, DomainAttribute,
-    DomainMatcher, DomainRule, DomainRuleType, GeoDB, GeoDBCache, GeoDataUpdater, GeoError, GeoIP,
-    GeoSite, GeoSourceConfig,
+    encode_geosite_list, load_geoip_categories, load_geosite_categories, parse_geoip_list,
+    parse_geoip_list_selective, parse_geosite_list, parse_geosite_list_selective, split_geo_urls,
+    DomainAttribute, DomainMatcher, DomainRule, DomainRuleType, GeoDB, GeoDBCache, GeoDataUpdater,
+    GeoError, GeoIP, GeoSite, GeoSourceConfig,
 };
 pub use node::{Config as NodeConfig, Dispatcher, Node, NodeHooks, Request};
 pub use outbounds::{

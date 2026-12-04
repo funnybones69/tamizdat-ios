@@ -107,13 +107,16 @@ impl ReplayGuard {
 
     /// Return `true` if `key` is already in the active window (does not insert).
     pub fn seen(&mut self, key: ReplayKey, now: Instant) -> bool {
-        self.reap(now, false);
-        if self.seen.contains_key(&key) {
-            self.hits += 1;
-            true
-        } else {
-            false
+        self.reap(now, true);
+        if let Some(&ts) = self.seen.get(&key) {
+            if now.saturating_duration_since(ts) <= self.window {
+                self.hits += 1;
+                return true;
+            }
+            self.seen.remove(&key);
+            self.evictions += 1;
         }
+        false
     }
 
     /// Record `key` at timestamp `now`.
@@ -126,10 +129,14 @@ impl ReplayGuard {
 
     /// Atomic check-and-mark: returns `true` if fresh (now recorded), `false` on replay.
     pub fn check(&mut self, key: ReplayKey, now: Instant) -> bool {
-        self.reap(now, false);
-        if self.seen.contains_key(&key) {
-            self.hits += 1;
-            return false;
+        self.reap(now, true);
+        if let Some(&ts) = self.seen.get(&key) {
+            if now.saturating_duration_since(ts) <= self.window {
+                self.hits += 1;
+                return false;
+            }
+            self.seen.remove(&key);
+            self.evictions += 1;
         }
         self.seen.insert(key, now);
         self.heap.push(HeapEntry { instant: now, key });
@@ -234,5 +241,33 @@ mod tests {
         assert_eq!(g.evictions(), 10);
         assert!(!g.seen(key(0), t0 + Duration::from_micros(50)));
         assert!(g.seen(key(41), t0 + Duration::from_micros(50)));
+    }
+
+    #[test]
+    fn throttled_reap_skips_full_scan_and_still_honors_window_expiry() {
+        let mut g = ReplayGuard::new(Some(Duration::from_secs(40)));
+        let t0 = Instant::now();
+        assert!(g.check(key(1), t0));
+        assert_eq!(g.last_reap, Some(t0));
+
+        // Within window/4 (10s), check() and seen() throttle full-table reap.
+        let t1 = t0 + Duration::from_secs(5);
+        assert!(g.check(key(2), t1));
+        assert!(g.seen(key(1), t1));
+        assert_eq!(g.last_reap, Some(t0));
+
+        // Trigger a reap at t0 + 38s so last_reap advances close to key(1)'s expiry.
+        let t2 = t0 + Duration::from_secs(38);
+        assert!(g.check(key(3), t2));
+        assert_eq!(g.last_reap, Some(t2));
+
+        // At t0 + 41s, key(1) is expired (>40s) even though (t3 - last_reap) = 3s <= 10s
+        // skips full-table reap: seen() and check() must still treat key(1) as expired.
+        let t3 = t0 + Duration::from_secs(41);
+        assert!(!g.seen(key(1), t3));
+        assert_eq!(g.last_reap, Some(t2));
+        assert!(g.check(key(1), t3));
+        // key(2) was inserted at t0 + 5s (age 36s <= 40s), so it is still a replay.
+        assert!(!g.check(key(2), t3));
     }
 }

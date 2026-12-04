@@ -221,3 +221,66 @@ async fn watch_server_telemost_pool_reuse_max_rooms_cap_and_login_required_fallb
 
     watch_srv.shutdown_all();
 }
+
+#[tokio::test]
+async fn watch_server_telemost_login_required_without_busy_room_returns_login_required() {
+    let watch_srv = WatchServer::new(Vec::new(), ServerHooks::default(), Duration::from_secs(30));
+    watch_srv.set_creator(Arc::new(|_provider| {
+        Box::pin(async { Err(RoomCreateError::LoginRequired("expired".to_owned())) })
+    }));
+
+    let err = match watch_srv.assign_room("telemost").await {
+        Err(e) => e,
+        Ok(_) => panic!("must return LoginRequired when no busy pooled room exists"),
+    };
+    assert!(matches!(err, RoomCreateError::LoginRequired(_)));
+    watch_srv.shutdown_all();
+}
+
+#[test]
+fn beacon_dns_follows_compression_pointers_and_scans_all_answer_rrs() {
+    // 1. decode_qname follows 0xC0 pointer to full domain name
+    let mut msg = vec![0u8; 12];
+    msg.extend_from_slice(&[7, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 3, b'c', b'o', b'm', 0]);
+    let ptr_off = msg.len();
+    msg.extend_from_slice(&[3, b's', b'u', b'b', 0xC0, 12]);
+    let (decoded, end) = decode_qname(&msg, ptr_off).expect("compressed qname");
+    assert_eq!(decoded, "sub.example.com");
+    assert_eq!(end, ptr_off + 6);
+
+    // 2. parse_txt_answer_all skips leading CNAME RR (#0) and reads TXT RR (#1)
+    let q = build_txt_query("alias.w.example.com.");
+    let (_, qend) = decode_qname(&q, 12).expect("qname");
+    let mut resp = Vec::new();
+    resp.extend_from_slice(&q[0..2]); // ID
+    resp.extend_from_slice(&[0x84, 0x00]); // QR=1, AA=1, RCODE=0
+    resp.extend_from_slice(&[0x00, 0x01]); // QDCOUNT=1
+    resp.extend_from_slice(&[0x00, 0x02]); // ANCOUNT=2 (CNAME + TXT)
+    resp.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]);
+    resp.extend_from_slice(&q[12..qend + 4]);
+    // RR #0: CNAME pointing to 0xC00C (rdlen=2)
+    resp.extend_from_slice(&[
+        0xC0, 0x0C, 0x00, 0x05, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xC0, 0x0C,
+    ]);
+    // RR #1: TXT "hello-txt"
+    let txt = b"hello-txt";
+    resp.extend_from_slice(&[
+        0xC0,
+        0x0C,
+        0x00,
+        0x10,
+        0x00,
+        0x01,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        (1 + txt.len()) as u8,
+        txt.len() as u8,
+    ]);
+    resp.extend_from_slice(txt);
+
+    let parsed = parse_txt_answer_all(&resp).expect("parse TXT in RR #1");
+    assert_eq!(parsed, vec!["hello-txt".to_owned()]);
+}

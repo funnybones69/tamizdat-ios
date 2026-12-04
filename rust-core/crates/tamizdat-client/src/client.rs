@@ -7,7 +7,7 @@
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use arc_swap::ArcSwap;
@@ -28,16 +28,85 @@ use tamizdat_h2::client::{ConfigBundleFetch, H2ClientConfig};
 #[cfg(feature = "full")]
 use tamizdat_routing::outbounds::{RttSnapshot, TamizdatClient};
 use tokio::sync::watch;
+use tokio::time::MissedTickBehavior;
 
 use crate::bundlecache::{host_key_from_addr, BundleCache, CacheKey};
 use crate::connpool::{ConnPool, PoolConfig, PoolError, PoolVariant, TransportFactory};
 use crate::cover_traffic::CoverDriver;
 use crate::dial::{
-    dial_authenticated_with_options, global_geneva_bandit, ClientError, DialOptions, H2Transport,
-    PoolTransport, RawDialHook, ServerIdentity,
+    dial_authenticated_with_options, global_geneva_bandit, is_outer_dead_client_error, ClientError,
+    DialOptions, H2Transport, PoolTransport, RawDialHook, ServerIdentity,
 };
 use crate::handshake_limiter::HandshakeLimiter;
 use crate::sessionid_cache::SessionIdCache;
+
+const BUNDLE_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
+const RTT_PROBE_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Cancel-safe RAII guard holding a reserved `active_streams` slot on an
+/// [`H2Transport`] until ownership transfers to a live stream wrapper (`disarm`)
+/// or the dial future fails/is cancelled.
+struct StreamSlotGuard {
+    transport: Option<Arc<H2Transport>>,
+}
+
+impl StreamSlotGuard {
+    fn new(transport: Arc<H2Transport>) -> Self {
+        Self {
+            transport: Some(transport),
+        }
+    }
+
+    fn transport(&self) -> &Arc<H2Transport> {
+        self.transport.as_ref().expect("StreamSlotGuard disarmed")
+    }
+
+    fn disarm(mut self) {
+        self.transport = None;
+    }
+}
+
+impl Drop for StreamSlotGuard {
+    fn drop(&mut self) {
+        if let Some(tr) = self.transport.take() {
+            tr.release_stream_slot();
+        }
+    }
+}
+
+struct InFlightFlagGuard<'a>(&'a AtomicBool);
+
+impl Drop for InFlightFlagGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// Non-owning [`AsyncDialer`] wrapper breaking the `Client -> CoverDriver -> Client` Arc cycle.
+struct WeakClientDialer(Weak<Client>);
+
+#[async_trait]
+impl AsyncDialer for WeakClientDialer {
+    async fn dial_tcp(&self, addr: &str) -> io::Result<Box<dyn AsyncStream>> {
+        let Some(client) = self.0.upgrade() else {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "client dropped",
+            ));
+        };
+        AsyncDialer::dial_tcp(client.as_ref(), addr).await
+    }
+
+    async fn dial_udp(&self, addr: &str) -> io::Result<Box<dyn AsyncPacketConn>> {
+        let Some(client) = self.0.upgrade() else {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "client dropped",
+            ));
+        };
+        AsyncDialer::dial_udp(client.as_ref(), addr).await
+    }
+}
 
 /// Callback invoked when the server pushes a one-shot user notification
 /// (e.g. `quota_exhausted`, `expired`, `admin_broadcast`).
@@ -449,6 +518,11 @@ impl Client {
                     let shared_clone = Arc::clone(&shared);
                     let pool_opt = pool_slot.lock().unwrap().clone();
                     tokio::spawn(async move {
+                        let _in_flight = InFlightFlagGuard(&shared_clone.bundle_fetch_in_flight);
+                        if !tr_clone.reserve_stream_slot() {
+                            return;
+                        }
+                        let _slot = StreamSlotGuard::new(Arc::clone(&tr_clone));
                         if let Err(err) = fetch_and_apply_bundle_inner(
                             &shared_clone,
                             pool_opt.as_ref(),
@@ -458,9 +532,6 @@ impl Client {
                         {
                             tracing::debug!(error = %err, "initial cover-config bundle fetch failed");
                         }
-                        shared_clone
-                            .bundle_fetch_in_flight
-                            .store(false, Ordering::Release);
                     });
                 }
 
@@ -481,7 +552,7 @@ impl Client {
         );
         *pool_slot.lock().unwrap() = Some(Arc::clone(&pool));
 
-        let (stop_tx, mut stop_rx) = watch::channel(false);
+        let (stop_tx, stop_rx) = watch::channel(false);
         let client = Arc::new(Self {
             shared,
             pool,
@@ -492,23 +563,59 @@ impl Client {
 
         if config.enable_background_tasks {
             if config.cover_traffic_enabled {
-                let dialer: Arc<dyn AsyncDialer> = client.clone();
+                let dialer: Arc<dyn AsyncDialer> =
+                    Arc::new(WeakClientDialer(Arc::downgrade(&client)));
                 let driver = CoverDriver::start(dialer, config.cover_traffic_targets.clone());
                 *client.shared.cover.lock().unwrap() = Some(driver);
             }
             if config.bundle_enabled {
-                let c = Arc::clone(&client);
+                let c_weak = Arc::downgrade(&client);
+                let mut rx = stop_rx.clone();
                 tokio::spawn(async move {
-                    let mut tick = tokio::time::interval(Duration::from_secs(5));
+                    let mut tick = tokio::time::interval(BUNDLE_REFRESH_INTERVAL);
+                    tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
                     tick.tick().await;
                     loop {
                         tokio::select! {
-                            _ = stop_rx.changed() => { if *stop_rx.borrow() { return; } }
+                            _ = rx.changed() => { if *rx.borrow() { return; } }
                             _ = tick.tick() => {
-                                if let Ok(tr) = c.pool.get_transport().await {
-                                    let _ = fetch_and_apply_bundle_inner(&c.shared, Some(&c.pool), &tr).await;
-                                    tr.release_stream_slot();
+                                let Some(c) = c_weak.upgrade() else { return; };
+                                if c.shared.closed.load(Ordering::Acquire) {
+                                    return;
                                 }
+                                if c.pool.transport_count() == 0 {
+                                    continue;
+                                }
+                                if let Some(tr) = c.pool.get_existing_transport_no_touch() {
+                                    let _slot = StreamSlotGuard::new(Arc::clone(&tr));
+                                    let _ = fetch_and_apply_bundle_inner(
+                                        &c.shared,
+                                        Some(&c.pool),
+                                        &tr,
+                                    )
+                                    .await;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+            if !config.disable_rtt_probe {
+                let c_weak = Arc::downgrade(&client);
+                let mut rx = stop_rx;
+                tokio::spawn(async move {
+                    let mut tick = tokio::time::interval(RTT_PROBE_INTERVAL);
+                    tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+                    tick.tick().await;
+                    loop {
+                        tokio::select! {
+                            _ = rx.changed() => { if *rx.borrow() { return; } }
+                            _ = tick.tick() => {
+                                let Some(c) = c_weak.upgrade() else { return; };
+                                if c.shared.closed.load(Ordering::Acquire) {
+                                    return;
+                                }
+                                let _ = c.shared.rtt_probe.probe_once(c.as_ref()).await;
                             }
                         }
                     }
@@ -591,9 +698,8 @@ impl Client {
             .get_transport()
             .await
             .map_err(|e| ClientError::Config(e.to_string()))?;
-        let res = fetch_and_apply_bundle_inner(&self.shared, Some(&self.pool), &tr).await;
-        tr.release_stream_slot();
-        res
+        let slot = StreamSlotGuard::new(tr);
+        fetch_and_apply_bundle_inner(&self.shared, Some(&self.pool), slot.transport()).await
     }
 
     pub fn close(&self) {
@@ -623,12 +729,26 @@ impl AsyncDialer for Client {
                 "client is closed",
             ));
         }
-        let tr = self.pool.get_transport().await.map_err(pool_err_to_io)?;
-        match tr.open_tcp_stream(addr).await {
-            Ok(stream) => Ok(stream),
-            Err(e) => {
-                tr.release_stream_slot();
-                Err(client_err_to_io(e))
+        let mut attempt = 0u8;
+        loop {
+            let tr = self.pool.get_transport().await.map_err(pool_err_to_io)?;
+            let slot = StreamSlotGuard::new(tr);
+            match slot.transport().open_tcp_stream(addr).await {
+                Ok(stream) => {
+                    slot.disarm();
+                    return Ok(stream);
+                }
+                Err(e) => {
+                    let stale = slot.transport().is_closed()
+                        || slot.transport().is_draining()
+                        || is_outer_dead_client_error(&e);
+                    drop(slot);
+                    if attempt == 0 && stale && !self.shared.closed.load(Ordering::Acquire) {
+                        attempt = 1;
+                        continue;
+                    }
+                    return Err(client_err_to_io(e));
+                }
             }
         }
     }
@@ -640,12 +760,26 @@ impl AsyncDialer for Client {
                 "client is closed",
             ));
         }
-        let tr = self.pool.get_transport().await.map_err(pool_err_to_io)?;
-        match tr.open_udp_tunnel(addr).await {
-            Ok(pkt) => Ok(pkt),
-            Err(e) => {
-                tr.release_stream_slot();
-                Err(client_err_to_io(e))
+        let mut attempt = 0u8;
+        loop {
+            let tr = self.pool.get_transport().await.map_err(pool_err_to_io)?;
+            let slot = StreamSlotGuard::new(tr);
+            match slot.transport().open_udp_tunnel(addr).await {
+                Ok(pkt) => {
+                    slot.disarm();
+                    return Ok(pkt);
+                }
+                Err(e) => {
+                    let stale = slot.transport().is_closed()
+                        || slot.transport().is_draining()
+                        || is_outer_dead_client_error(&e);
+                    drop(slot);
+                    if attempt == 0 && stale && !self.shared.closed.load(Ordering::Acquire) {
+                        attempt = 1;
+                        continue;
+                    }
+                    return Err(client_err_to_io(e));
+                }
             }
         }
     }
@@ -836,5 +970,207 @@ fn client_err_to_io(e: ClientError) -> io::Error {
     match e {
         ClientError::Io(io_err) => io_err,
         other => io::Error::other(other.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_rustls::TlsAcceptor;
+
+    fn test_tls_acceptor() -> TlsAcceptor {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let cert = rcgen::generate_simple_self_signed(vec!["ok.ru".to_string()]).unwrap();
+        let cert_der = rustls::pki_types::CertificateDer::from(cert.cert.der().to_vec());
+        let key_der =
+            rustls::pki_types::PrivateKeyDer::try_from(cert.key_pair.serialize_der()).unwrap();
+        let mut srv_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der], key_der)
+        .unwrap();
+        srv_cfg.alpn_protocols = vec![b"h2".to_vec()];
+        TlsAcceptor::from(Arc::new(srv_cfg))
+    }
+
+    fn base_test_config(raw_dialer: RawDialHook) -> ClientConfig {
+        ClientConfig {
+            server_addr: "127.0.0.1:443".into(),
+            primary_sni: "ok.ru".into(),
+            server_name: "ok.ru".into(),
+            public_key: [0x11; 32],
+            master_short_id: [0x22; 8],
+            disable_default_security: true,
+            tcp_fragmentation: false,
+            record_fragmentation: false,
+            cover_traffic_enabled: false,
+            bundle_enabled: false,
+            enable_background_tasks: false,
+            strict_single_h2: true,
+            max_streams_per_conn: 1,
+            raw_dialer: Some(raw_dialer),
+            ..ClientConfig::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_slot_guard_releases_slot_on_cancelled_dial_tcp() {
+        let acceptor = test_tls_acceptor();
+        let raw_dialer: RawDialHook = Arc::new(move |_addr| {
+            let acceptor = acceptor.clone();
+            Box::pin(async move {
+                let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+                tokio::spawn(async move {
+                    let tls = acceptor.accept(server_io).await.unwrap();
+                    let mut h2_srv = h2::server::handshake(tls).await.unwrap();
+                    let mut req_idx = 0usize;
+                    while let Some(Ok((req, mut respond))) = h2_srv.accept().await {
+                        req_idx += 1;
+                        if req_idx == 1 {
+                            // Never reply to the first CONNECT so client times out and cancels.
+                            tokio::spawn(async move {
+                                let _hold = (req, respond);
+                                std::future::pending::<()>().await;
+                            });
+                        } else {
+                            tokio::spawn(async move {
+                                let mut send = respond
+                                    .send_response(tamizdat_h2::server::connect_ok_response(), false)
+                                    .unwrap();
+                                send.send_data(bytes::Bytes::from_static(b"ok"), true)
+                                    .unwrap();
+                            });
+                        }
+                    }
+                });
+                Ok(Box::new(client_io) as Box<dyn AsyncStream>)
+            })
+        });
+
+        let client = Client::new(base_test_config(raw_dialer)).unwrap();
+
+        // First dial cancels while waiting for CONNECT response; max_streams_per_conn = 1.
+        assert!(tokio::time::timeout(
+            Duration::from_millis(80),
+            AsyncDialer::dial_tcp(client.as_ref(), "hang.test:443"),
+        )
+        .await
+        .is_err());
+
+        // If StreamSlotGuard leaked the slot, strict_single_h2 + max_streams_per_conn=1 would
+        // permanently return WouldBlock / Backpressure(1). Instead, the second dial succeeds.
+        let mut s = tokio::time::timeout(
+            Duration::from_secs(2),
+            AsyncDialer::dial_tcp(client.as_ref(), "ok.test:443"),
+        )
+        .await
+        .expect("second dial timed out")
+        .expect("slot leaked after cancelled dial_tcp");
+        let mut out = [0u8; 2];
+        s.read_exact(&mut out).await.unwrap();
+        assert_eq!(&out, b"ok");
+        client.close();
+    }
+
+    #[tokio::test]
+    async fn dial_tcp_retries_once_on_stale_pooled_transport() {
+        let acceptor = test_tls_acceptor();
+        let conn_count = Arc::new(AtomicUsize::new(0));
+        let kill_first_tx = Arc::new(Mutex::new(None::<tokio::sync::oneshot::Sender<()>>));
+        let kill_slot = Arc::clone(&kill_first_tx);
+        let counter = Arc::clone(&conn_count);
+
+        let raw_dialer: RawDialHook = Arc::new(move |_addr| {
+            let acceptor = acceptor.clone();
+            let n = counter.fetch_add(1, Ordering::AcqRel) + 1;
+            let kill_slot = Arc::clone(&kill_slot);
+            Box::pin(async move {
+                let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+                tokio::spawn(async move {
+                    let tls = acceptor.accept(server_io).await.unwrap();
+                    let mut h2_srv = h2::server::handshake(tls).await.unwrap();
+                    if n == 1 {
+                        let (tx, mut rx) = tokio::sync::oneshot::channel();
+                        *kill_slot.lock().unwrap() = Some(tx);
+                        loop {
+                            tokio::select! {
+                                _ = &mut rx => {
+                                    // Simulate server restart / GOAWAY on idle connection #1.
+                                    h2_srv.graceful_shutdown();
+                                    let _ = std::future::poll_fn(|cx| h2_srv.poll_closed(cx)).await;
+                                    return;
+                                }
+                                next = h2_srv.accept() => {
+                                    let Some(Ok((req, mut respond))) = next else { return; };
+                                    tokio::spawn(async move {
+                                        let mut send = respond
+                                            .send_response(
+                                                tamizdat_h2::server::connect_ok_response(),
+                                                false,
+                                            )
+                                            .unwrap();
+                                        send.send_data(bytes::Bytes::from_static(b"c1"), true)
+                                            .unwrap();
+                                        let mut recv = req.into_body();
+                                        while let Some(Ok(_)) = recv.data().await {}
+                                    });
+                                }
+                            }
+                        }
+                    } else {
+                        while let Some(Ok((_req, mut respond))) = h2_srv.accept().await {
+                            tokio::spawn(async move {
+                                let mut send = respond
+                                    .send_response(
+                                        tamizdat_h2::server::connect_ok_response(),
+                                        false,
+                                    )
+                                    .unwrap();
+                                send.send_data(bytes::Bytes::from_static(b"c2"), true)
+                                    .unwrap();
+                            });
+                        }
+                    }
+                });
+                Ok(Box::new(client_io) as Box<dyn AsyncStream>)
+            })
+        });
+
+        let client = Client::new(base_test_config(raw_dialer)).unwrap();
+
+        // Warm up connection #1.
+        let mut s1 = AsyncDialer::dial_tcp(client.as_ref(), "first.test:443")
+            .await
+            .unwrap();
+        let mut b1 = [0u8; 2];
+        s1.read_exact(&mut b1).await.unwrap();
+        assert_eq!(&b1, b"c1");
+        s1.shutdown().await.unwrap();
+        drop(s1);
+
+        // Kill connection #1 from the server side while idle in the pool.
+        let tx = kill_first_tx.lock().unwrap().take().unwrap();
+        let _ = tx.send(());
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // Next dial_tcp must recover transparently on connection #2 (either via
+        // is_closed pruning or 1 retry on outer-dead error).
+        let mut s2 = tokio::time::timeout(
+            Duration::from_secs(2),
+            AsyncDialer::dial_tcp(client.as_ref(), "second.test:443"),
+        )
+        .await
+        .expect("dial_tcp retry timed out")
+        .expect("dial_tcp failed instead of retrying on fresh transport");
+        let mut b2 = [0u8; 2];
+        s2.read_exact(&mut b2).await.unwrap();
+        assert_eq!(&b2, b"c2");
+        assert_eq!(conn_count.load(Ordering::Acquire), 2);
+        client.close();
     }
 }

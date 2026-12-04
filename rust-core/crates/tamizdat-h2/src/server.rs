@@ -3,6 +3,7 @@
 //! and `InTunnelInterceptor` dispatch (`vks-creds.tamizdat.invalid:80`).
 
 use std::future::Future;
+use std::time::Duration;
 
 use bytes::Bytes;
 use h2::server::{Builder, SendResponse};
@@ -14,8 +15,10 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::task::JoinSet;
 
 use crate::{
-    H2StreamConn, H2TunnelError, CONFIG_AUTHORITY, INITIAL_CONN_WINDOW_SIZE,
-    INITIAL_STREAM_WINDOW_SIZE, MAX_FRAME_SIZE, PROTOCOL_HEADER, PROTOCOL_TCP, PROTOCOL_UDP,
+    map_h2_error, run_read_idle_keepalive, ActivityTrackIo, H2StreamConn, H2TunnelError,
+    CONFIG_AUTHORITY, DEFAULT_PING_TIMEOUT, DEFAULT_READ_IDLE_TIMEOUT,
+    DEFAULT_SERVER_SHUTDOWN_GRACE, INITIAL_CONN_WINDOW_SIZE, INITIAL_STREAM_WINDOW_SIZE,
+    MAX_FRAME_SIZE, PROTOCOL_HEADER, PROTOCOL_TCP, PROTOCOL_UDP,
 };
 
 /// Classified incoming HTTP/2 request matching Go `serveH2`.
@@ -157,6 +160,35 @@ pub struct AcceptedStream {
     pub request: ServerRequest,
 }
 
+/// Server-side HTTP/2 flow-control, keepalive, and teardown settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct H2ServerConfig {
+    pub max_concurrent_streams: u32,
+    pub initial_connection_window_size: u32,
+    pub initial_stream_window_size: u32,
+    pub max_frame_size: u32,
+    /// Idle read duration before sending a server-to-client HTTP/2 PING (`None` disables).
+    pub read_idle_timeout: Option<Duration>,
+    /// Maximum wait for a client PONG reply before closing the connection.
+    pub ping_timeout: Duration,
+    /// Grace window to await in-flight stream handler tasks on connection close before aborting them.
+    pub shutdown_grace_timeout: Duration,
+}
+
+impl Default for H2ServerConfig {
+    fn default() -> Self {
+        Self {
+            max_concurrent_streams: MAX_STREAMS,
+            initial_connection_window_size: INITIAL_CONN_WINDOW_SIZE,
+            initial_stream_window_size: INITIAL_STREAM_WINDOW_SIZE,
+            max_frame_size: MAX_FRAME_SIZE,
+            read_idle_timeout: Some(DEFAULT_READ_IDLE_TIMEOUT),
+            ping_timeout: DEFAULT_PING_TIMEOUT,
+            shutdown_grace_timeout: DEFAULT_SERVER_SHUTDOWN_GRACE,
+        }
+    }
+}
+
 /// Perform one server HTTP/2 handshake with Go-matched flow-control windows and
 /// default `MAX_STREAMS`, dispatching each stream in a bounded `JoinSet`.
 pub async fn serve<T, F, Fut>(io: T, handler: F) -> Result<(), H2TunnelError>
@@ -165,7 +197,7 @@ where
     F: Fn(Request<RecvStream>, SendResponse<Bytes>) -> Fut + Clone + Send + Sync + 'static,
     Fut: Future<Output = Result<(), H2TunnelError>> + Send + 'static,
 {
-    serve_with_max_streams(io, MAX_STREAMS, handler).await
+    serve_with_config(io, H2ServerConfig::default(), handler).await
 }
 
 /// Same as [`serve`] with an explicit `max_concurrent_streams` limit.
@@ -179,22 +211,153 @@ where
     F: Fn(Request<RecvStream>, SendResponse<Bytes>) -> Fut + Clone + Send + Sync + 'static,
     Fut: Future<Output = Result<(), H2TunnelError>> + Send + 'static,
 {
+    serve_with_config(
+        io,
+        H2ServerConfig {
+            max_concurrent_streams,
+            ..H2ServerConfig::default()
+        },
+        handler,
+    )
+    .await
+}
+
+/// Server HTTP/2 loop with configurable flow-control windows, read-idle PING
+/// keepalive, and bounded stream-task teardown on connection close.
+pub async fn serve_with_config<T, F, Fut>(
+    io: T,
+    config: H2ServerConfig,
+    handler: F,
+) -> Result<(), H2TunnelError>
+where
+    T: AsyncRead + AsyncWrite + Unpin,
+    F: Fn(Request<RecvStream>, SendResponse<Bytes>) -> Fut + Clone + Send + Sync + 'static,
+    Fut: Future<Output = Result<(), H2TunnelError>> + Send + 'static,
+{
+    let (tracked_io, epoch, last_read_ms) = ActivityTrackIo::new(io);
     let mut conn = Builder::new()
-        .max_concurrent_streams(max_concurrent_streams.max(1))
-        .initial_connection_window_size(INITIAL_CONN_WINDOW_SIZE)
-        .initial_window_size(INITIAL_STREAM_WINDOW_SIZE)
-        .max_frame_size(MAX_FRAME_SIZE)
-        .handshake(io)
+        .max_concurrent_streams(config.max_concurrent_streams.max(1))
+        .initial_connection_window_size(config.initial_connection_window_size)
+        .initial_window_size(config.initial_stream_window_size)
+        .max_frame_size(config.max_frame_size)
+        .handshake(tracked_io)
         .await
-        .map_err(|e| H2TunnelError::Stream(e.to_string()))?;
+        .map_err(map_h2_error)?;
+
+    let ping_pong = conn.ping_pong();
+    let idle_timeout = config.read_idle_timeout.filter(|d| !d.is_zero());
     let mut tasks = JoinSet::new();
-    while let Some(next) = conn.accept().await {
-        while tasks.try_join_next().is_some() {}
-        let (req, respond) = next.map_err(|e| H2TunnelError::Stream(e.to_string()))?;
-        let handler = handler.clone();
-        tasks.spawn(async move { handler(req, respond).await });
+    let mut accept_err: Option<H2TunnelError> = None;
+    let mut keepalive_timed_out = false;
+
+    match (idle_timeout, ping_pong) {
+        (Some(idle), Some(pp)) => {
+            let keepalive =
+                run_read_idle_keepalive(pp, epoch, last_read_ms, idle, config.ping_timeout);
+            tokio::pin!(keepalive);
+
+            loop {
+                let next = tokio::select! {
+                    res = conn.accept() => res,
+                    _ = &mut keepalive => {
+                        keepalive_timed_out = true;
+                        conn.abrupt_shutdown(h2::Reason::NO_ERROR);
+                        break;
+                    }
+                };
+                let Some(next) = next else {
+                    break;
+                };
+                while tasks.try_join_next().is_some() {}
+                match next {
+                    Ok((req, respond)) => {
+                        let handler = handler.clone();
+                        tasks.spawn(async move { handler(req, respond).await });
+                    }
+                    Err(e) => {
+                        accept_err = Some(map_h2_error(e));
+                        break;
+                    }
+                }
+            }
+        }
+        _ => {
+            while let Some(next) = conn.accept().await {
+                while tasks.try_join_next().is_some() {}
+                match next {
+                    Ok((req, respond)) => {
+                        let handler = handler.clone();
+                        tasks.spawn(async move { handler(req, respond).await });
+                    }
+                    Err(e) => {
+                        accept_err = Some(map_h2_error(e));
+                        break;
+                    }
+                }
+            }
+        }
     }
-    while tasks.join_next().await.is_some() {}
+
+    let grace = if config.shutdown_grace_timeout.is_zero() {
+        DEFAULT_SERVER_SHUTDOWN_GRACE
+    } else {
+        config.shutdown_grace_timeout
+    };
+
+    if keepalive_timed_out || accept_err.is_some() {
+        // Peer is dead or errored: drop the H2 connection immediately so all
+        // in-flight stream handlers receive EOF/BrokenPipe and unwind promptly.
+        drop(conn);
+        if !tasks.is_empty()
+            && tokio::time::timeout(grace, async {
+                while tasks.join_next().await.is_some() {}
+            })
+            .await
+            .is_err()
+        {
+            tasks.abort_all();
+            while tasks.join_next().await.is_some() {}
+        }
+        if keepalive_timed_out {
+            return Err(H2TunnelError::ConnectionClosed(
+                "HTTP/2 server keepalive PING timed out".into(),
+            ));
+        }
+        return Err(accept_err.unwrap());
+    }
+
+    if !tasks.is_empty() {
+        let drained = tokio::time::timeout(grace, async {
+            let mut conn_closed = false;
+            loop {
+                if tasks.is_empty() {
+                    break;
+                }
+                if conn_closed {
+                    if tasks.join_next().await.is_none() {
+                        break;
+                    }
+                } else {
+                    tokio::select! {
+                        item = tasks.join_next() => {
+                            if item.is_none() {
+                                break;
+                            }
+                        }
+                        _ = std::future::poll_fn(|cx| conn.poll_closed(cx)) => {
+                            conn_closed = true;
+                        }
+                    }
+                }
+            }
+        })
+        .await;
+        if drained.is_err() {
+            drop(conn);
+            tasks.abort_all();
+            while tasks.join_next().await.is_some() {}
+        }
+    }
     Ok(())
 }
 
@@ -240,5 +403,49 @@ mod tests {
             classify_metadata("CONNECT", "", None),
             Err(H2TunnelError::HttpStatus(400))
         );
+    }
+
+    #[tokio::test]
+    async fn server_read_idle_ping_timeout_aborts_wedged_stream_tasks() {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let srv_cfg = H2ServerConfig {
+            read_idle_timeout: Some(Duration::from_millis(40)),
+            ping_timeout: Duration::from_millis(60),
+            shutdown_grace_timeout: Duration::from_millis(50),
+            ..H2ServerConfig::default()
+        };
+
+        let srv = tokio::spawn(async move {
+            serve_with_config(server_io, srv_cfg, |_req, mut respond| async move {
+                let _send = respond
+                    .send_response(connect_ok_response(), false)
+                    .map_err(map_h2_error)?;
+                // Intentionally wedge handler forever to test bounded shutdown_grace_timeout.
+                std::future::pending::<()>().await;
+                Ok(())
+            })
+            .await
+        });
+
+        let (sender, mut conn) = h2::client::handshake(client_io).await.unwrap();
+        let req = crate::client::build_connect_request(
+            "proxy:443",
+            &crate::ConnectRequest::tcp("dst:443"),
+        )
+        .unwrap();
+        let (resp_fut, _send) = sender.ready().await.unwrap().send_request(req, false).unwrap();
+        // Drive client connection just until 200 OK is received, then stop polling
+        // so server PING frames never receive a PONG.
+        let _resp = tokio::select! {
+            r = resp_fut => r.unwrap(),
+            _ = &mut conn => panic!("client connection ended unexpectedly"),
+        };
+
+        let res = tokio::time::timeout(Duration::from_secs(2), srv)
+            .await
+            .expect("server hung despite ping_timeout and shutdown_grace_timeout")
+            .unwrap();
+        assert!(matches!(res, Err(H2TunnelError::ConnectionClosed(_))));
+        drop(conn);
     }
 }

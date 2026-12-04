@@ -36,7 +36,12 @@ const DNS_LANE_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const DNS_TXID_STALE_TIMEOUT: Duration = Duration::from_secs(10);
 const TCP_SOCKET_IDLE_TIMEOUT: SmolDuration = SmolDuration::from_secs(120);
 const TCP_SOCKET_KEEPALIVE: SmolDuration = SmolDuration::from_secs(30);
-const DOWNSTREAM_CHAN_CAP: usize = 32;
+const UPSTREAM_CHAN_CAP: usize = 32;
+const DOWNSTREAM_CHAN_CAP: usize = 16;
+const NON_DNS_UDP_RECV_BUF: usize = 4096;
+const POLL_DELAY_MIN: Duration = Duration::from_millis(1);
+const POLL_DELAY_ACTIVE_MAX: Duration = Duration::from_millis(250);
+const POLL_DELAY_IDLE_MAX: Duration = Duration::from_millis(500);
 const TCP_HALF_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 static LAST_DNS_RTT_MS: AtomicU64 = AtomicU64::new(0);
@@ -366,6 +371,7 @@ async fn run_netstack_loop(
 
     let (ev_tx, mut ev_rx) = mpsc::channel::<StackEvent>(1024);
     let (in_tx, mut in_rx) = mpsc::channel::<Vec<u8>>(512);
+    let (flow_shutdown_tx, flow_shutdown_rx) = watch::channel(false);
     let tcp_wake = Arc::new(Notify::new());
 
     // Reader task pumping raw IP packets from the OS/virtual TUN device.
@@ -386,8 +392,6 @@ async fn run_netstack_loop(
         }
     });
 
-    let mut poll_tick = tokio::time::interval(Duration::from_millis(10));
-    poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut gc_tick = tokio::time::interval(Duration::from_secs(5));
     gc_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -395,6 +399,18 @@ async fn run_netstack_loop(
         if stopped.load(Ordering::Acquire) || *shutdown_rx.borrow() {
             break;
         }
+        let max_poll_delay = if tcp_flows.is_empty() {
+            POLL_DELAY_IDLE_MAX
+        } else {
+            POLL_DELAY_ACTIVE_MAX
+        };
+        let next_poll_delay = match iface.poll_delay(smol_now(epoch), &sockets) {
+            Some(d) => Duration::from_micros(d.total_micros()).clamp(POLL_DELAY_MIN, max_poll_delay),
+            None => max_poll_delay,
+        };
+        let poll_sleep = tokio::time::sleep(next_poll_delay);
+        tokio::pin!(poll_sleep);
+
         tokio::select! {
             _ = wait_shutdown(&mut shutdown_rx) => break,
             maybe_pkt = in_rx.recv() => {
@@ -405,6 +421,7 @@ async fn run_netstack_loop(
                     dialer: &dialer,
                     ev_tx: &ev_tx,
                     tcp_wake: &tcp_wake,
+                    shutdown_rx: &flow_shutdown_rx,
                     tcp_rx_size,
                     tcp_tx_size,
                     udp_idle_timeout,
@@ -455,7 +472,7 @@ async fn run_netstack_loop(
                 }
             }
             _ = tcp_wake.notified() => {}
-            _ = poll_tick.tick() => {}
+            _ = &mut poll_sleep => {}
             _ = gc_tick.tick() => {
                 let now = Instant::now();
                 let before = udp_flows.len();
@@ -529,6 +546,11 @@ async fn run_netstack_loop(
                     .bytes_client_to_target
                     .fetch_add(chunk.len() as i64, Ordering::Relaxed);
                 if tx.try_send(chunk).is_err() {
+                    flow.aborted = true;
+                    flow.to_upstream = None;
+                    let _ = flow.abort_tx.send(true);
+                    flow.downstream_buf.clear();
+                    flow.downstream_off = 0;
                     sock.abort();
                     break;
                 }
@@ -626,8 +648,17 @@ async fn run_netstack_loop(
         }
     }
 
+    let _ = flow_shutdown_tx.send(true);
     for (_, flow) in tcp_flows.drain() {
         let _ = flow.abort_tx.send(true);
+    }
+    let closed_udp = udp_flows.len() + dns_lanes.len();
+    udp_flows.clear();
+    dns_lanes.clear();
+    if closed_udp > 0 {
+        global_telemetry()
+            .tunnels_udp_closed
+            .fetch_add(closed_udp as i64, Ordering::Relaxed);
     }
     stopped.store(true, Ordering::SeqCst);
     device.close();
@@ -639,6 +670,7 @@ struct InboundFlowConfig<'a> {
     dialer: &'a Arc<NativeDialer>,
     ev_tx: &'a mpsc::Sender<StackEvent>,
     tcp_wake: &'a Arc<Notify>,
+    shutdown_rx: &'a watch::Receiver<bool>,
     tcp_rx_size: usize,
     tcp_tx_size: usize,
     udp_idle_timeout: Duration,
@@ -707,7 +739,7 @@ fn handle_inbound_packet(
                 }
                 opened_new_syn = true;
                 let handle = sockets.add(sock);
-                let (to_up_tx, mut to_up_rx) = mpsc::channel::<Vec<u8>>(128);
+                let (to_up_tx, mut to_up_rx) = mpsc::channel::<Vec<u8>>(UPSTREAM_CHAN_CAP);
                 let (from_up_tx, from_up_rx) = mpsc::channel::<Vec<u8>>(DOWNSTREAM_CHAN_CAP);
                 let (abort_tx, mut abort_rx) = watch::channel(false);
                 tcp_flows.insert(
@@ -851,7 +883,11 @@ fn handle_inbound_packet(
                         lane.last_active = Instant::now();
                         return false;
                     }
-                    dns_lanes.remove(&dst_addr);
+                    if dns_lanes.remove(&dst_addr).is_some() {
+                        global_telemetry()
+                            .tunnels_udp_closed
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
                 }
                 let lane_id = *next_dns_lane_id;
                 *next_dns_lane_id = next_dns_lane_id.wrapping_add(1).max(1);
@@ -878,17 +914,11 @@ fn handle_inbound_packet(
                 };
                 let dialer = Arc::clone(dialer);
                 let ev_tx = ev_tx.clone();
+                let mut lane_shutdown_rx = cfg.shutdown_rx.clone();
                 tokio::spawn(async move {
-                    let pc = match dialer.dial_udp(&meta).await {
-                        Ok(pc) => pc,
-                        Err(err) => {
-                            if debug_log {
-                                debug!(
-                                    "netstack DNS lane dial {} failed: {}",
-                                    meta.destination_string(),
-                                    err
-                                );
-                            }
+                    let pc = tokio::select! {
+                        biased;
+                        _ = wait_shutdown(&mut lane_shutdown_rx) => {
                             let _ = ev_tx
                                 .send(StackEvent::DnsLaneClosed {
                                     dst: dst_addr,
@@ -897,12 +927,33 @@ fn handle_inbound_packet(
                                 .await;
                             return;
                         }
+                        res = dialer.dial_udp(&meta) => match res {
+                            Ok(pc) => pc,
+                            Err(err) => {
+                                if debug_log {
+                                    debug!(
+                                        "netstack DNS lane dial {} failed: {}",
+                                        meta.destination_string(),
+                                        err
+                                    );
+                                }
+                                let _ = ev_tx
+                                    .send(StackEvent::DnsLaneClosed {
+                                        dst: dst_addr,
+                                        lane_id,
+                                    })
+                                    .await;
+                                return;
+                            }
+                        },
                     };
                     let mut recv_buf = vec![0u8; 4096];
                     let mut pending: HashMap<u16, (SocketAddr, u16, Instant)> = HashMap::new();
                     let mut next_txid: u16 = 1;
                     loop {
                         tokio::select! {
+                            biased;
+                            _ = wait_shutdown(&mut lane_shutdown_rx) => break,
                             maybe_item = to_up_rx.recv() => {
                                 let Some((client_src, mut dgram)) = maybe_item else { break; };
                                 if dgram.len() < 2 {
@@ -1020,20 +1071,28 @@ fn handle_inbound_packet(
             };
             let dialer = Arc::clone(dialer);
             let ev_tx = ev_tx.clone();
+            let mut udp_shutdown_rx = cfg.shutdown_rx.clone();
             tokio::spawn(async move {
-                let pc = match dialer.dial_udp(&meta).await {
-                    Ok(pc) => pc,
-                    Err(err) => {
-                        if debug_log {
-                            debug!(
-                                "netstack UDP dial {} failed: {}",
-                                meta.destination_string(),
-                                err
-                            );
-                        }
+                let pc = tokio::select! {
+                    biased;
+                    _ = wait_shutdown(&mut udp_shutdown_rx) => {
                         let _ = ev_tx.send(StackEvent::UdpClosed { key }).await;
                         return;
                     }
+                    res = dialer.dial_udp(&meta) => match res {
+                        Ok(pc) => pc,
+                        Err(err) => {
+                            if debug_log {
+                                debug!(
+                                    "netstack UDP dial {} failed: {}",
+                                    meta.destination_string(),
+                                    err
+                                );
+                            }
+                            let _ = ev_tx.send(StackEvent::UdpClosed { key }).await;
+                            return;
+                        }
+                    },
                 };
                 let dst_addr = meta.destination_addr();
                 let effective_udp_idle = if dst_port == 53 {
@@ -1041,9 +1100,11 @@ fn handle_inbound_packet(
                 } else {
                     udp_idle_timeout
                 };
-                let mut recv_buf = vec![0u8; 65_535];
+                let mut recv_buf = vec![0u8; NON_DNS_UDP_RECV_BUF];
                 loop {
                     tokio::select! {
+                        biased;
+                        _ = wait_shutdown(&mut udp_shutdown_rx) => break,
                         maybe_dgram = to_up_rx.recv() => {
                             let Some(dgram) = maybe_dgram else { break; };
                             global_telemetry().bytes_client_to_target.fetch_add(dgram.len() as i64, Ordering::Relaxed);
@@ -1427,5 +1488,120 @@ mod icmp_tests {
         }
 
         handle.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn udp_and_dns_dials_cancel_promptly_on_netstack_shutdown() {
+        use std::sync::atomic::AtomicUsize;
+        use tamizdat_core::traits::{AsyncDialer, AsyncPacketConn, AsyncStream};
+
+        struct DropSignal(Arc<AtomicUsize>, Arc<Notify>);
+        impl Drop for DropSignal {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                self.1.notify_waiters();
+            }
+        }
+
+        struct HangingUdpDialer {
+            started: Arc<AtomicUsize>,
+            started_notify: Arc<Notify>,
+            cancelled: Arc<AtomicUsize>,
+            cancelled_notify: Arc<Notify>,
+        }
+
+        #[async_trait]
+        impl AsyncDialer for HangingUdpDialer {
+            async fn dial_tcp(&self, _addr: &str) -> io::Result<Box<dyn AsyncStream>> {
+                Err(io::Error::new(io::ErrorKind::Unsupported, "no tcp"))
+            }
+
+            async fn dial_udp(&self, _addr: &str) -> io::Result<Box<dyn AsyncPacketConn>> {
+                let _guard = DropSignal(
+                    Arc::clone(&self.cancelled),
+                    Arc::clone(&self.cancelled_notify),
+                );
+                self.started.fetch_add(1, Ordering::SeqCst);
+                self.started_notify.notify_waiters();
+                // Simulate a stalled 32s upstream UDP dial.
+                tokio::time::sleep(Duration::from_secs(32)).await;
+                Err(io::Error::new(io::ErrorKind::TimedOut, "stalled"))
+            }
+        }
+
+        let started = Arc::new(AtomicUsize::new(0));
+        let started_notify = Arc::new(Notify::new());
+        let cancelled = Arc::new(AtomicUsize::new(0));
+        let cancelled_notify = Arc::new(Notify::new());
+
+        let (tun, peer) = VirtualTun::pair("utun-cancel-test", 1280);
+        let hanging = Arc::new(HangingUdpDialer {
+            started: Arc::clone(&started),
+            started_notify: Arc::clone(&started_notify),
+            cancelled: Arc::clone(&cancelled),
+            cancelled_notify: Arc::clone(&cancelled_notify),
+        });
+        let opts = Options {
+            mtu: 1280,
+            dial_attempt_timeout: Duration::from_secs(30),
+            ..Options::default()
+        };
+        let dialer = NativeDialer::from_async_dialer(
+            Arc::clone(&hanging) as Arc<dyn AsyncDialer>,
+            &opts,
+        );
+        let handle = NetstackHandle::spawn(tun, dialer, &opts);
+
+        let client_ip = Ipv4Addr::new(198, 18, 0, 1);
+        // 1) DNS lane dial (port 53, >=12 byte payload)
+        let dns_pkt = build_ipv4_udp_packet(
+            client_ip,
+            52_001,
+            Ipv4Addr::new(1, 1, 1, 1),
+            53,
+            b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00",
+        )
+        .unwrap();
+        // 2) Non-DNS UDP flow dial (port 9999)
+        let udp_pkt = build_ipv4_udp_packet(
+            client_ip,
+            52_002,
+            Ipv4Addr::new(8, 8, 4, 4),
+            9999,
+            b"hello-udp",
+        )
+        .unwrap();
+        peer.tx.send(dns_pkt).await.unwrap();
+        peer.tx.send(udp_pkt).await.unwrap();
+
+        // Wait for both UDP dials to enter `dial_udp`.
+        let wait_started = tokio::time::timeout(Duration::from_secs(2), async {
+            while started.load(Ordering::SeqCst) < 2 {
+                started_notify.notified().await;
+            }
+        })
+        .await;
+        assert!(wait_started.is_ok(), "both UDP dials should have started");
+        assert_eq!(cancelled.load(Ordering::SeqCst), 0);
+
+        // Shut down netstack and verify both in-flight UDP dials cancel promptly (<500ms).
+        let stop_started = Instant::now();
+        handle.stop().await.unwrap();
+
+        let wait_cancelled = tokio::time::timeout(Duration::from_millis(500), async {
+            while cancelled.load(Ordering::SeqCst) < 2 {
+                cancelled_notify.notified().await;
+            }
+        })
+        .await;
+        assert!(
+            wait_cancelled.is_ok(),
+            "in-flight DNS + UDP dials must cancel promptly on shutdown (cancelled={})",
+            cancelled.load(Ordering::SeqCst)
+        );
+        assert!(
+            stop_started.elapsed() < Duration::from_secs(1),
+            "shutdown should not block on stalled UDP dials"
+        );
     }
 }

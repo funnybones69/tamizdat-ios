@@ -4,6 +4,7 @@
 //! + `Resumption::disabled()`), ClientHello fragmentation (`ClientHelloFragmenter`
 //! + `GenevaBandit`), Linux `TCP_QUICKACK`, and `RecordFragmenter` H2 shaping.
 
+use std::collections::VecDeque;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -31,7 +32,7 @@ use tamizdat_h2::{
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
-use tokio::sync::Mutex;
+use tokio::sync::{watch, Mutex};
 use tokio_rustls::TlsConnector;
 
 use crate::sessionid_cache::SessionIdCache;
@@ -219,6 +220,19 @@ pub async fn dial_authenticated_with_options(
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TLS handshake timeout"));
         match tls_res {
             Ok(Ok(s)) => {
+                if opts.fingerprint.is_some() && s.get_ref().1.alpn_protocol() != Some(b"h2") {
+                    let negotiated = s
+                        .get_ref()
+                        .1
+                        .alpn_protocol()
+                        .map(|p| String::from_utf8_lossy(p).into_owned())
+                        .unwrap_or_else(|| "<none>".into());
+                    s.get_ref().0.report_outcome(false);
+                    return Err(ClientError::Io(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("expected ALPN h2, negotiated {negotiated}"),
+                    )));
+                }
                 s.get_ref().0.report_outcome(true);
                 global_telemetry().observe_handshake_nanos(start.elapsed().as_nanos() as i64);
                 Ok(Box::new(s))
@@ -254,6 +268,19 @@ pub async fn dial_authenticated_with_options(
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TLS handshake timeout"));
         match tls_res {
             Ok(Ok(s)) => {
+                if opts.fingerprint.is_some() && s.get_ref().1.alpn_protocol() != Some(b"h2") {
+                    let negotiated = s
+                        .get_ref()
+                        .1
+                        .alpn_protocol()
+                        .map(|p| String::from_utf8_lossy(p).into_owned())
+                        .unwrap_or_else(|| "<none>".into());
+                    s.get_ref().0.report_outcome(false);
+                    return Err(ClientError::Io(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("expected ALPN h2, negotiated {negotiated}"),
+                    )));
+                }
                 s.get_ref().0.report_outcome(true);
                 let _ = set_tcp_quickack(s.get_ref().0.inner(), true);
                 global_telemetry().observe_handshake_nanos(start.elapsed().as_nanos() as i64);
@@ -317,7 +344,7 @@ pub struct H2Transport {
     bytes_soft_cap: AtomicI64,
     last_active_unix_ns: AtomicI64,
     draining: AtomicBool,
-    closed: AtomicBool,
+    closed: Arc<AtomicBool>,
     fragmenter: RecordFragmenter,
     drain_timeout: Duration,
 }
@@ -363,11 +390,30 @@ impl H2Transport {
             bytes_soft_cap: AtomicI64::new(0),
             last_active_unix_ns: AtomicI64::new(now_unix_ns()),
             draining: AtomicBool::new(false),
-            closed: AtomicBool::new(false),
+            closed: Arc::new(AtomicBool::new(false)),
             fragmenter: RecordFragmenter::new(record_fragmentation),
             drain_timeout,
         });
         Ok(t)
+    }
+
+    fn handle_tunnel_error(&self, e: &H2TunnelError, holds_caller_slot: bool) {
+        if self.client.is_closed() {
+            self.close();
+            return;
+        }
+        if is_outer_dead_error(e) {
+            let other_streams = if holds_caller_slot {
+                self.stream_count() > 1
+            } else {
+                self.stream_count() > 0
+            };
+            if e.is_go_away() && other_streams {
+                self.mark_draining();
+            } else {
+                self.close();
+            }
+        }
     }
 
     pub fn add_bytes_sent(&self, n: usize) {
@@ -393,9 +439,7 @@ impl H2Transport {
         let connected = match res {
             Ok(c) => c,
             Err(e) => {
-                if is_outer_dead_error(&e) {
-                    self.close();
-                }
+                self.handle_tunnel_error(&e, true);
                 return Err(ClientError::H2(e));
             }
         };
@@ -417,21 +461,21 @@ impl H2Transport {
         let connected = match res {
             Ok(c) => c,
             Err(e) => {
-                if is_outer_dead_error(&e) {
-                    self.close();
-                }
+                self.handle_tunnel_error(&e, true);
                 return Err(ClientError::H2(e));
             }
         };
         let target_addr = destination
             .parse::<SocketAddr>()
             .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 0)));
+        let (close_tx, _) = watch::channel(false);
         Ok(Box::new(H2UdpPacketConn {
             send: Mutex::new(connected.send),
-            recv: Mutex::new((connected.recv, UdpFrameDecoder::new(), Vec::new())),
+            recv: Mutex::new((connected.recv, UdpFrameDecoder::new(), VecDeque::new())),
             target_addr,
             transport: Arc::clone(self),
             closed: AtomicBool::new(false),
+            close_tx,
         }))
     }
 
@@ -440,10 +484,17 @@ impl H2Transport {
         &self,
         if_none_match: Option<&str>,
     ) -> Result<ConfigBundleFetch, ClientError> {
-        self.client
+        match self
+            .client
             .fetch_config_bundle_parsed(false, if_none_match)
             .await
-            .map_err(ClientError::H2)
+        {
+            Ok(v) => Ok(v),
+            Err(e) => {
+                self.handle_tunnel_error(&e, false);
+                Err(ClientError::H2(e))
+            }
+        }
     }
 
     pub fn drain_timeout(&self) -> Duration {
@@ -453,19 +504,36 @@ impl H2Transport {
 
 impl PoolTransport for H2Transport {
     fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::Acquire)
+        self.closed.load(Ordering::Acquire) || self.client.is_closed()
     }
 
     fn is_draining(&self) -> bool {
-        self.draining.load(Ordering::Acquire)
+        self.draining.load(Ordering::Acquire) || self.client.is_draining()
     }
 
     fn mark_draining(&self) {
-        self.draining.store(true, Ordering::Release);
+        if !self.draining.swap(true, Ordering::AcqRel) {
+            self.client.mark_draining();
+            let timeout = self.drain_timeout;
+            if !timeout.is_zero() {
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    let closed = Arc::clone(&self.closed);
+                    let client = self.client.clone();
+                    handle.spawn(async move {
+                        tokio::time::sleep(timeout).await;
+                        if !closed.swap(true, Ordering::AcqRel) {
+                            client.close();
+                        }
+                    });
+                }
+            }
+        }
     }
 
     fn close(&self) {
+        self.draining.store(true, Ordering::Release);
         self.closed.store(true, Ordering::Release);
+        self.client.close();
     }
 
     fn stream_count(&self) -> u32 {
@@ -615,15 +683,44 @@ impl AsyncWrite for ShapedH2Stream {
 /// Framed UDP packet connection over a single H2 CONNECT `udp/1` stream.
 struct H2UdpPacketConn {
     send: Mutex<h2::SendStream<Bytes>>,
-    recv: Mutex<(h2::RecvStream, UdpFrameDecoder, Vec<Bytes>)>,
+    recv: Mutex<(h2::RecvStream, UdpFrameDecoder, VecDeque<Bytes>)>,
     target_addr: SocketAddr,
     transport: Arc<H2Transport>,
     closed: AtomicBool,
+    close_tx: watch::Sender<bool>,
+}
+
+/// Ensures cancelling or erroring mid-frame immediately poisons the UDP tunnel
+/// so subsequent callers never emit desynchronized length-prefixed bytes.
+struct UdpFrameWriteGuard<'a> {
+    conn: &'a H2UdpPacketConn,
+    partial_sent: bool,
+}
+
+impl Drop for UdpFrameWriteGuard<'_> {
+    fn drop(&mut self) {
+        if self.partial_sent {
+            self.conn.closed.store(true, Ordering::Release);
+            let _ = self.conn.close_tx.send(true);
+        }
+    }
+}
+
+async fn wait_udp_closed(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
 }
 
 impl Drop for H2UdpPacketConn {
     fn drop(&mut self) {
         self.closed.store(true, Ordering::Release);
+        let _ = self.close_tx.send(true);
         self.transport.release_stream_slot();
     }
 }
@@ -631,22 +728,50 @@ impl Drop for H2UdpPacketConn {
 #[async_trait]
 impl AsyncPacketConn for H2UdpPacketConn {
     async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-        if self.closed.load(Ordering::Acquire) {
+        let mut close_rx = self.close_tx.subscribe();
+        if self.closed.load(Ordering::Acquire) || *close_rx.borrow() {
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "udp tunnel closed",
             ));
         }
-        let mut guard = self.recv.lock().await;
+        let mut guard = tokio::select! {
+            biased;
+            _ = wait_udp_closed(&mut close_rx) => {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "udp tunnel closed"));
+            }
+            g = self.recv.lock() => g,
+        };
         let (recv, decoder, queue) = &mut *guard;
         loop {
-            if !queue.is_empty() {
-                let pkt = queue.remove(0);
-                let n = pkt.len().min(buf.len());
-                buf[..n].copy_from_slice(&pkt[..n]);
-                return Ok((n, self.target_addr));
+            if self.closed.load(Ordering::Acquire) || *close_rx.borrow() {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "udp tunnel closed",
+                ));
             }
-            let Some(chunk) = recv.data().await else {
+            if let Some(pkt) = queue.pop_front() {
+                if pkt.len() > buf.len() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "udp datagram ({} bytes) exceeds receive buffer ({} bytes)",
+                            pkt.len(),
+                            buf.len()
+                        ),
+                    ));
+                }
+                buf[..pkt.len()].copy_from_slice(&pkt);
+                return Ok((pkt.len(), self.target_addr));
+            }
+            let next = tokio::select! {
+                biased;
+                _ = wait_udp_closed(&mut close_rx) => {
+                    return Err(io::Error::new(io::ErrorKind::BrokenPipe, "udp tunnel closed"));
+                }
+                chunk = recv.data() => chunk,
+            };
+            let Some(chunk) = next else {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "udp stream EOF",
@@ -664,7 +789,8 @@ impl AsyncPacketConn for H2UdpPacketConn {
     }
 
     async fn send_to(&self, buf: &[u8], _target: SocketAddr) -> io::Result<usize> {
-        if self.closed.load(Ordering::Acquire) {
+        let mut close_rx = self.close_tx.subscribe();
+        if self.closed.load(Ordering::Acquire) || *close_rx.borrow() {
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "udp tunnel closed",
@@ -673,14 +799,43 @@ impl AsyncPacketConn for H2UdpPacketConn {
         let mut remaining = tamizdat_h2::encode_udp_frame(buf)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         let total_wire = remaining.len();
-        let mut send = self.send.lock().await;
+        let mut send = tokio::select! {
+            biased;
+            _ = wait_udp_closed(&mut close_rx) => {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "udp tunnel closed"));
+            }
+            g = self.send.lock() => g,
+        };
+        if self.closed.load(Ordering::Acquire) || *close_rx.borrow() {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "udp tunnel closed",
+            ));
+        }
+        let mut frame_guard = UdpFrameWriteGuard {
+            conn: self,
+            partial_sent: false,
+        };
         while !remaining.is_empty() {
             send.reserve_capacity(remaining.len());
-            let cap = match std::future::poll_fn(|cx| send.poll_capacity(cx)).await {
+            let cap_poll = tokio::select! {
+                biased;
+                _ = wait_udp_closed(&mut close_rx) => {
+                    return Err(io::Error::new(io::ErrorKind::BrokenPipe, "udp tunnel closed"));
+                }
+                res = std::future::poll_fn(|cx| send.poll_capacity(cx)) => res,
+            };
+            let cap = match cap_poll {
                 Some(Ok(n)) if n > 0 => n,
                 Some(Ok(_)) => continue,
-                Some(Err(e)) => return Err(io::Error::new(io::ErrorKind::BrokenPipe, e)),
+                Some(Err(e)) => {
+                    self.closed.store(true, Ordering::Release);
+                    let _ = self.close_tx.send(true);
+                    return Err(io::Error::new(io::ErrorKind::BrokenPipe, e));
+                }
                 None => {
+                    self.closed.store(true, Ordering::Release);
+                    let _ = self.close_tx.send(true);
                     return Err(io::Error::new(
                         io::ErrorKind::BrokenPipe,
                         "udp stream capacity closed",
@@ -689,9 +844,14 @@ impl AsyncPacketConn for H2UdpPacketConn {
             };
             let chunk_len = cap.min(remaining.len());
             let chunk = remaining.split_to(chunk_len);
-            send.send_data(chunk, false)
-                .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, e))?;
+            if let Err(e) = send.send_data(chunk, false) {
+                self.closed.store(true, Ordering::Release);
+                let _ = self.close_tx.send(true);
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, e));
+            }
+            frame_guard.partial_sent = !remaining.is_empty();
         }
+        frame_guard.partial_sent = false;
         self.transport.add_bytes_sent(total_wire);
         Ok(buf.len())
     }
@@ -701,7 +861,9 @@ impl AsyncPacketConn for H2UdpPacketConn {
     }
 
     async fn close(&self) -> io::Result<()> {
-        if !self.closed.swap(true, Ordering::AcqRel) {
+        let was_closed = self.closed.swap(true, Ordering::AcqRel);
+        let _ = self.close_tx.send(true);
+        if !was_closed {
             let mut send = self.send.lock().await;
             let _ = send.send_data(Bytes::new(), true);
         }
@@ -716,17 +878,24 @@ pub fn randomized_bytes_soft_cap(base: i64) -> i64 {
     base + rand::thread_rng().gen_range(0..=1536)
 }
 
-fn is_outer_dead_error(e: &H2TunnelError) -> bool {
+pub(crate) fn is_outer_dead_error(e: &H2TunnelError) -> bool {
+    e.is_outer_dead()
+}
+
+pub(crate) fn is_outer_dead_client_error(e: &ClientError) -> bool {
     match e {
-        H2TunnelError::Stream(msg) => {
-            let lower = msg.to_ascii_lowercase();
-            lower.contains("closed")
-                || lower.contains("eof")
-                || lower.contains("broken pipe")
-                || lower.contains("connection reset")
-                || lower.contains("goaway")
-        }
-        H2TunnelError::StreamClosed => true,
+        ClientError::H2(h2_err) => h2_err.is_outer_dead(),
+        ClientError::Io(io_err) => matches!(
+            io_err.kind(),
+            io::ErrorKind::UnexpectedEof
+                | io::ErrorKind::ConnectionReset
+                | io::ErrorKind::ConnectionAborted
+                | io::ErrorKind::BrokenPipe
+                | io::ErrorKind::TimedOut
+                | io::ErrorKind::NotConnected
+                | io::ErrorKind::WriteZero
+        ),
+        ClientError::Closed => true,
         _ => false,
     }
 }
@@ -1169,5 +1338,136 @@ mod tests {
         // Because SniSplit recorded a loss (score 1/3 < 1/2), greedy bandit must rotate away.
         assert_ne!(bandit.pick(&addr), Strategy::SniSplit);
         let _ = srv.await;
+    }
+
+    #[test]
+    fn is_outer_dead_error_recognizes_h2_04_formats() {
+        let dead_cases = [
+            H2TunnelError::Stream("connection error received: not a result of an error".into()),
+            H2TunnelError::Stream("unexpected end of file".into()),
+            H2TunnelError::Stream("connection aborted".into()),
+            H2TunnelError::Stream("timed out".into()),
+            H2TunnelError::Stream("stream ID overflowed".into()),
+            H2TunnelError::Stream("received GOAWAY".into()),
+            H2TunnelError::Stream("connection closed".into()),
+            H2TunnelError::Stream("unexpected EOF".into()),
+            H2TunnelError::Stream("broken pipe".into()),
+            H2TunnelError::Stream("connection reset by peer".into()),
+            H2TunnelError::StreamClosed,
+            H2TunnelError::GoAway("connection error received: not a result of an error".into()),
+            H2TunnelError::ConnectionClosed("transport died".into()),
+        ];
+        for err in &dead_cases {
+            assert!(
+                is_outer_dead_error(err),
+                "expected outer-dead classification for {err:?}"
+            );
+        }
+
+        let live_cases = [
+            H2TunnelError::PaymentRequired,
+            H2TunnelError::ConnectRejected(502),
+            H2TunnelError::HttpStatus(404),
+            H2TunnelError::Stream("stream error received: stream no longer needed".into()),
+            H2TunnelError::InvalidAuthority,
+        ];
+        for err in &live_cases {
+            assert!(
+                !is_outer_dead_error(err),
+                "did not expect outer-dead classification for {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn h2_udp_packet_conn_close_wakes_parked_recv_from_and_checks_buf_size() {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+
+        let srv = tokio::spawn(async move {
+            let mut h2_srv = h2::server::handshake(server_io).await.unwrap();
+            let (req, mut respond) = h2_srv.accept().await.unwrap().unwrap();
+            let mut send = respond
+                .send_response(server::connect_ok_response(), false)
+                .unwrap();
+            let _recv = req.into_body();
+            // Send one 10-byte datagram, then stay open without sending EOF.
+            let frame = tamizdat_h2::encode_udp_frame(b"0123456789").unwrap();
+            send.send_data(frame, false).unwrap();
+            while let Some(Ok(_)) = h2_srv.accept().await {}
+        });
+
+        let transport = H2Transport::connect_over(
+            Box::new(client_io),
+            "127.0.0.1:443",
+            "ok.ru",
+            16,
+            false,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert!(transport.reserve_stream_slot());
+        let udp: Arc<dyn AsyncPacketConn> =
+            Arc::from(transport.open_udp_tunnel("8.8.8.8:53").await.unwrap());
+
+        // Buffer smaller than 10-byte datagram must return InvalidInput instead of silent truncation.
+        let mut tiny = [0u8; 4];
+        let small_err = udp.recv_from(&mut tiny).await.unwrap_err();
+        assert_eq!(small_err.kind(), io::ErrorKind::InvalidInput);
+
+        // Now park recv_from on an idle stream and call close() from another task.
+        let udp_reader = Arc::clone(&udp);
+        let reader_task = tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            udp_reader.recv_from(&mut buf).await
+        });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        udp.close().await.unwrap();
+
+        let err = tokio::time::timeout(Duration::from_secs(1), reader_task)
+            .await
+            .expect("H2UdpPacketConn::close() did not wake parked recv_from()")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+
+        drop(udp);
+        transport.close();
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn h2_transport_mark_draining_forces_close_after_drain_timeout() {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let srv = tokio::spawn(async move {
+            let mut h2_srv = h2::server::handshake(server_io).await.unwrap();
+            while let Some(Ok(_)) = h2_srv.accept().await {}
+        });
+
+        let transport = H2Transport::connect_over(
+            Box::new(client_io),
+            "127.0.0.1:443",
+            "ok.ru",
+            16,
+            false,
+            Duration::from_millis(50),
+        )
+        .await
+        .unwrap();
+        assert!(!transport.is_draining());
+        assert!(!transport.is_closed());
+
+        transport.mark_draining();
+        assert!(transport.is_draining());
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !transport.is_closed() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("drain_timeout did not force-close draining H2Transport");
+
+        let _ = tokio::time::timeout(Duration::from_secs(1), srv).await;
     }
 }

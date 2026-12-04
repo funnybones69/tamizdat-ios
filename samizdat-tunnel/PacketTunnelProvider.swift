@@ -138,12 +138,17 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var lastReconnectAt = Date.distantPast
     private struct PathState {
         var interfaceID: String? = nil
+        var detectorSummary: String? = nil
         var satisfied: Bool = true
     }
     private let pathStateLock = OSAllocatedUnfairLock<PathState>(initialState: .init())
     private var lastPathInterfaceID: String? {
         get { pathStateLock.withLock { $0.interfaceID } }
         set { pathStateLock.withLock { $0.interfaceID = newValue } }
+    }
+    private var lastDetectorPathSummary: String? {
+        get { pathStateLock.withLock { $0.detectorSummary } }
+        set { pathStateLock.withLock { $0.detectorSummary = newValue } }
     }
     private var lastPathSatisfied: Bool {
         get { pathStateLock.withLock { $0.satisfied } }
@@ -338,8 +343,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             return
         }
 
-        if policy.usesVKS && VKSPreferences.isConfigured(profileBlob: activeBlob) {
-            appendExtLog("info: [vks] NATIVE Telemost upstream configured in Rust core (specs=\(VKSPreferences.telemostSpecs(profileBlob: activeBlob)))")
+        let vksProfileBlob = combinedConfigBlob.isEmpty ? activeBlob : combinedConfigBlob
+        if policy.usesVKS && VKSPreferences.isConfigured(profileBlob: vksProfileBlob) {
+            appendExtLog("info: [vks] NATIVE Telemost upstream configured in Rust core (specs=\(VKSPreferences.telemostSpecs(profileBlob: vksProfileBlob)))")
             ExtLog.info("[vks] NATIVE Telemost upstream configured in Rust core")
         } else {
             let vksReason = policy.usesVKS ? "Telemost not configured (missing shortid or wake zone/rooms)" : "endpoint is not whitelist"
@@ -384,6 +390,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         pathMonitor?.cancel()
         pathMonitor = nil
         lastPathInterfaceID = nil
+        lastDetectorPathSummary = nil
 
         swiftHeartbeatTimer?.cancel()
         swiftHeartbeatTimer = nil
@@ -453,6 +460,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let satisfied = (path.status == .satisfied)
         let kind = describePath(path)
         let detectorPath = WhitelistProbeEngine.pathSelection(path)
+        lastDetectorPathSummary = detectorPath.summary
         whitelistDetector?.notePathChange(
             satisfied: satisfied,
             fingerprint: detectorPath.summary
@@ -543,13 +551,19 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 return
             }
 
+            let vksProfileBlob = self.combinedConfigBlob.isEmpty ? blob : self.combinedConfigBlob
             self.appendExtLog("info: rewire gen=\(generation) start mode=\(mode.rawValue) effective=\(policy.effectiveEndpoint.rawValue) upstream=\(policy.upstream.rawValue)")
-            if mode == .backup && !VKSPreferences.isConfigured(profileBlob: blob) {
+            if mode == .backup && !VKSPreferences.isConfigured(profileBlob: vksProfileBlob) {
                 self.appendExtLog("warn: rewire gen=\(generation) whitelist mode without a VKS key — the dial path cannot start until a shortid is saved")
             }
 
-            let modeRaw = Self.upstreamModeRaw(policy)
-            _ = modeRaw.withCString { tamizdat_ios_set_upstream_mode($0) }
+            let vksActive = policy.usesVKS && VKSPreferences.isConfigured(profileBlob: vksProfileBlob)
+            if !vksActive {
+                // Stop any prior VKS room transport BEFORE publishing the new H2
+                // upstream so `stop_vks()` never closes freshly opened H2 flows.
+                _ = Self.takeCString(tamizdat_ios_stop_vks())
+                self.appendExtLog("info: [vks] rewire — carrier is not VKS or has no shortid; room transport stopped")
+            }
 
             let configJSON = self.buildCoreConfigJSON(configBlob: blob, policy: policy)
             let rc = configJSON.withCString { tamizdat_ios_rewire($0) }
@@ -557,19 +571,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 let err = Self.takeCString(tamizdat_ios_last_error())
                 self.appendExtLog("warn: rewire gen=\(generation) tamizdat_ios_rewire rc=\(rc): \(err)")
             } else {
-                self.appendExtLog("info: rewire gen=\(generation) ok — Rust upstream client rebuilt")
+                self.appendExtLog("info: rewire gen=\(generation) ok — Rust upstream client rebuilt (stale flows closed once by core)")
+                if vksActive {
+                    // `tamizdat_ios_rewire` already armed native VKS from `configJSON.vks`.
+                    self.appendExtLog("info: [vks] rewire armed native room transport via configJSON")
+                }
             }
 
-            if policy.usesVKS && VKSPreferences.isConfigured(profileBlob: blob) {
-                // `tamizdat_ios_rewire` already armed native VKS from `configJSON.vks`.
-                self.appendExtLog("info: [vks] rewire armed native room transport via configJSON")
-            } else {
-                _ = Self.takeCString(tamizdat_ios_stop_vks())
-                self.appendExtLog("info: [vks] rewire — carrier is not VKS or has no shortid; room transport stopped")
-            }
-
-            let closed = tamizdat_ios_close_all_flows()
-            self.appendExtLog("info: rewire gen=\(generation) force-closed \(closed) stale flows")
             self.finishRewireGeneration(generation)
         }
     }
@@ -642,13 +650,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             "tun_prefix": Self.tunnelPrefix,
             "fingerprint": "ios",
         ]
-        if policy.usesVKS && VKSPreferences.isConfigured(profileBlob: configBlob) {
+        let vksProfileBlob = combinedConfigBlob.isEmpty ? configBlob : combinedConfigBlob
+        if policy.usesVKS && VKSPreferences.isConfigured(profileBlob: vksProfileBlob) {
             root["vks"] = [
                 "mode": "native",
-                "specs": VKSPreferences.telemostSpecs(profileBlob: configBlob),
-                "short_id_hex": VKSPreferences.beaconShortIDHex(profileBlob: configBlob),
-                "wake_dns": VKSPreferences.wakeDNS(profileBlob: configBlob),
-                "wake_zone": VKSPreferences.wakeZone(profileBlob: configBlob),
+                "specs": VKSPreferences.telemostSpecs(profileBlob: vksProfileBlob),
+                "short_id_hex": VKSPreferences.beaconShortIDHex(profileBlob: vksProfileBlob),
+                "wake_dns": VKSPreferences.wakeDNS(profileBlob: vksProfileBlob),
+                "wake_zone": VKSPreferences.wakeZone(profileBlob: vksProfileBlob),
             ]
         }
         guard let data = try? JSONSerialization.data(withJSONObject: root),
@@ -711,10 +720,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             },
             pathProvider: { [weak self] in self?.pathMonitor?.currentPath }
         )
-        detector.notePathChange(
-            satisfied: lastPathSatisfied,
-            fingerprint: lastPathInterfaceID ?? "uninitialized"
-        )
+        if let summary = lastDetectorPathSummary {
+            detector.notePathChange(
+                satisfied: lastPathSatisfied,
+                fingerprint: summary
+            )
+        }
         whitelistDetector = detector
         detector.start()
     }
@@ -744,7 +755,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     } else {
                         self?.appendExtLog("info: setConfigBlob network settings re-applied for \(newIP)")
                     }
+                    self?.rewireUpstream()
+                    completionHandler?("configApplied".data(using: .utf8))
                 }
+                return
             }
             rewireUpstream()
             completionHandler?("configApplied".data(using: .utf8))
@@ -802,10 +816,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
         case "refreshVKSLadder":
             let policy = self.upstreamPolicy(mode: EndpointModeStore.current, backup: backupBlob)
-            let blob = Self.pick(mode: EndpointModeStore.current, primary: primaryBlob, backup: backupBlob)
-            appendExtLog("info: app requested Telemost VKS refresh → effective=\(policy.effectiveEndpoint.rawValue) specs=\(VKSPreferences.telemostSpecs(profileBlob: blob))")
-            if policy.usesVKS && VKSPreferences.isConfigured(profileBlob: blob) {
-                let vksStatus = Self.startVKSNative(profileBlob: blob)
+            let vksProfileBlob = combinedConfigBlob.isEmpty
+                ? Self.pick(mode: EndpointModeStore.current, primary: primaryBlob, backup: backupBlob)
+                : combinedConfigBlob
+            appendExtLog("info: app requested Telemost VKS refresh → effective=\(policy.effectiveEndpoint.rawValue) specs=\(VKSPreferences.telemostSpecs(profileBlob: vksProfileBlob))")
+            if policy.usesVKS && VKSPreferences.isConfigured(profileBlob: vksProfileBlob) {
+                let vksStatus = Self.startVKSNative(profileBlob: vksProfileBlob)
                 appendExtLog("info: [vks] Telemost refresh re-armed: \(vksStatus)")
             } else {
                 _ = Self.takeCString(tamizdat_ios_stop_vks())
@@ -918,20 +934,31 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             return []
         }
 
-        var hints = addrinfo()
-        hints.ai_family = AF_INET
-        hints.ai_socktype = SOCK_STREAM
+        let lock = NSLock()
         let sem = DispatchSemaphore(value: 0)
         var found: [String] = []
+        var didSignal = false
+        func signalOnce() {
+            lock.lock()
+            defer { lock.unlock() }
+            if didSignal { return }
+            didSignal = true
+            sem.signal()
+        }
+
         DispatchQueue.global(qos: .utility).async {
+            var hints = addrinfo()
+            hints.ai_family = AF_INET
+            hints.ai_socktype = SOCK_STREAM
             var res: UnsafeMutablePointer<addrinfo>?
             defer { if let res = res { freeaddrinfo(res) } }
             guard getaddrinfo(trimmed, nil, &hints, &res) == 0 else {
-                sem.signal()
+                signalOnce()
                 return
             }
-            var cursor = res
+            var localFound: [String] = []
             var seen = Set<String>()
+            var cursor = res
             while let item = cursor {
                 if item.pointee.ai_family == AF_INET, let raw = item.pointee.ai_addr {
                     var addr = raw.withMemoryRebound(to: sockaddr_in.self, capacity: 1) {
@@ -940,15 +967,21 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
                     if inet_ntop(AF_INET, &addr, &buf, socklen_t(INET_ADDRSTRLEN)) != nil {
                         let ip = String(cString: buf)
-                        if seen.insert(ip).inserted { found.append(ip) }
+                        if seen.insert(ip).inserted { localFound.append(ip) }
                     }
                 }
                 cursor = item.pointee.ai_next
             }
-            sem.signal()
+            lock.lock()
+            found = localFound
+            lock.unlock()
+            signalOnce()
         }
         _ = sem.wait(timeout: .now() + 2.0)
-        return found
+        lock.lock()
+        let snapshot = found
+        lock.unlock()
+        return snapshot
     }
 
     // MARK: – Network settings
@@ -970,6 +1003,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         var probeTargets: [String] = []
         probeTargets.append(contentsOf: WhitelistProbePreferences.foreignControlTargets)
         probeTargets.append(contentsOf: WhitelistProbePreferences.domesticAllowlistedTargets)
+        probeTargets.append(contentsOf: WhitelistProbeEngine.tlsFallbackExcludedIPs)
         let wakeDNSHost = VKSPreferences.wakeDNSHost(profileBlob: combinedConfigBlob)
         if !wakeDNSHost.isEmpty {
             probeTargets.append(wakeDNSHost)

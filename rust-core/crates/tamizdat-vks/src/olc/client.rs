@@ -10,7 +10,7 @@ use parking_lot::RwLock;
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{watch, Notify};
+use tokio::sync::watch;
 
 use crate::olc::control::{run_control, ControlConfig, HealthTracker};
 use crate::olc::crypto::{KeySet, Role};
@@ -136,14 +136,15 @@ pub async fn run_with_ready(
         timeout: tunnelcore::liveness_timeout(tr.as_ref()),
         ..Default::default()
     };
-    let ctrl_task =
+    let mut ctrl_task =
         tokio::spawn(async move { run_control(ctrl_stream, ctrl_cfg, ctrl_stop_rx).await });
 
-    let session_active = Arc::new(Notify::new());
     let data_sess = Arc::clone(&pair.data_session);
     let ack_timeout = tunnelcore::connect_ack_timeout(tr.as_ref());
     let socks_user = cfg.socks_user.clone();
     let socks_pass = cfg.socks_pass.clone();
+    let mut link_dead = false;
+    let mut ctrl_done = false;
 
     let result = loop {
         tokio::select! {
@@ -168,9 +169,21 @@ pub async fn run_with_ready(
                     }
                 }
             }
-            _ = session_active.notified() => {
+            _ = tr.watch_connection(), if !link_dead => {
+                link_dead = true;
                 if cfg.exit_on_reconnect_exhaustion {
                     break Err(anyhow::anyhow!("olc client link ended"));
+                }
+            }
+            res = &mut ctrl_task, if !ctrl_done => {
+                ctrl_done = true;
+                let reason = match res {
+                    Ok(Err(e)) => format!("olc client control plane failed: {e}"),
+                    Ok(Ok(())) => "olc client control plane ended".to_owned(),
+                    Err(e) => format!("olc client control task panicked: {e}"),
+                };
+                if cfg.exit_on_reconnect_exhaustion {
+                    break Err(anyhow::anyhow!("{reason}"));
                 }
             }
         }

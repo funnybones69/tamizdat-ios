@@ -292,6 +292,7 @@ async fn handle_udp_associate(
                                     dest.clone(),
                                     src,
                                     Arc::clone(&client_srcs),
+                                    Arc::clone(&flows),
                                 );
                                 conn
                             }
@@ -312,6 +313,12 @@ async fn handle_udp_associate(
                     if cfg.debug {
                         debug!(%dest, %e, "SOCKS5 UDP send_to failed");
                     }
+                    let mut guard = flows.lock().await;
+                    if guard.get(&dest).is_some_and(|cur| Arc::ptr_eq(cur, &pc)) {
+                        guard.remove(&dest);
+                    }
+                    drop(guard);
+                    let _ = pc.close().await;
                 }
             }
         }
@@ -324,6 +331,7 @@ async fn handle_udp_associate(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_udp_return_pump(
     relay: Arc<UdpSocket>,
     pc: Arc<dyn AsyncPacketConn>,
@@ -332,6 +340,7 @@ fn spawn_udp_return_pump(
     dest_key: String,
     initial_client: SocketAddr,
     client_srcs: Arc<Mutex<HashMap<String, SocketAddr>>>,
+    flows: Arc<Mutex<HashMap<String, Arc<dyn AsyncPacketConn>>>>,
 ) {
     let header = build_socks5_udp_header(&host, port);
     tokio::spawn(async move {
@@ -347,6 +356,13 @@ fn spawn_udp_return_pump(
             out.extend_from_slice(&header);
             out.extend_from_slice(&buf[..n]);
             let _ = relay.send_to(&out, client).await;
+        }
+        let mut guard = flows.lock().await;
+        if guard
+            .get(&dest_key)
+            .is_some_and(|cur| Arc::ptr_eq(cur, &pc))
+        {
+            guard.remove(&dest_key);
         }
     });
 }

@@ -15,12 +15,14 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use hmac::{Hmac, Mac};
 use parking_lot::Mutex;
-use rand::RngCore;
+use rand::{Rng, RngCore};
 use sha2::Sha256;
 use tokio::net::UdpSocket;
 use tokio::sync::watch;
 
 use crate::watch::{match_provider_key, provider_wake_key, short_id_key, WatchServer};
+
+const BEACON_CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(8);
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -136,21 +138,35 @@ pub fn decode_answer_spec(short_id_hex: &str, nonce: &str, encoded: &str) -> Opt
 // Minimal DNS wire codec (A + TXT queries & authoritative TTL=0 answers)
 // ---------------------------------------------------------------------------
 
-pub fn decode_qname(msg: &[u8], mut off: usize) -> Option<(String, usize)> {
+pub fn decode_qname(msg: &[u8], start: usize) -> Option<(String, usize)> {
     let mut labels = Vec::new();
+    let mut off = start;
+    let mut end_off: Option<usize> = None;
+    let mut jumps = 0usize;
+
     for _ in 0..128 {
         if off >= msg.len() {
             return None;
         }
         let l = msg[off] as usize;
         if l == 0 {
-            return Some((labels.join("."), off + 1));
+            let consumed = end_off.unwrap_or(off + 1);
+            return Some((labels.join("."), consumed));
         }
         if (l & 0xC0) == 0xC0 {
             if off + 1 >= msg.len() {
                 return None;
             }
-            return Some((labels.join("."), off + 2));
+            let ptr = ((l & 0x3F) << 8) | (msg[off + 1] as usize);
+            if ptr >= msg.len() || jumps >= 32 {
+                return None;
+            }
+            if end_off.is_none() {
+                end_off = Some(off + 2);
+            }
+            off = ptr;
+            jumps += 1;
+            continue;
         }
         if (l & 0xC0) != 0 || off + 1 + l > msg.len() {
             return None;
@@ -162,8 +178,10 @@ pub fn decode_qname(msg: &[u8], mut off: usize) -> Option<(String, usize)> {
 }
 
 fn build_dns_query(name: &str, qtype: u16) -> Vec<u8> {
+    let txid: u16 = rand::thread_rng().gen();
+    let [id0, id1] = txid.to_be_bytes();
     let mut msg = vec![
-        0xAB, 0xCD, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        id0, id1, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     ];
     for label in name.trim_end_matches('.').split('.') {
         if label.is_empty() {
@@ -246,48 +264,66 @@ pub fn parse_txt_answer_all(msg: &[u8]) -> anyhow::Result<Vec<String>> {
     if msg.len() < 12 {
         anyhow::bail!("short response");
     }
-    let ancount = u16::from_be_bytes([msg[6], msg[7]]);
+    let flags = u16::from_be_bytes([msg[2], msg[3]]);
+    let rcode = flags & 0x000F;
+    if rcode != 0 {
+        anyhow::bail!("dns error rcode={rcode}");
+    }
+    let qdcount = u16::from_be_bytes([msg[4], msg[5]]) as usize;
+    let ancount = u16::from_be_bytes([msg[6], msg[7]]) as usize;
     if ancount < 1 {
         anyhow::bail!("no answer");
     }
-    let (_, qend) = decode_qname(msg, 12).ok_or_else(|| anyhow::anyhow!("bad question"))?;
-    if qend + 4 > msg.len() {
-        anyhow::bail!("bad question");
-    }
-    let mut off = qend + 4;
-    if off < msg.len() && (msg[off] & 0xC0) == 0xC0 {
-        off += 2;
-    } else {
-        let (_, next) = decode_qname(msg, off).ok_or_else(|| anyhow::anyhow!("bad answer name"))?;
-        off = next;
-    }
-    if off + 10 > msg.len() {
-        anyhow::bail!("truncated answer");
-    }
-    let rtype = u16::from_be_bytes([msg[off], msg[off + 1]]);
-    if rtype != 16 {
-        anyhow::bail!("not TXT (type {rtype})");
-    }
-    let rdlen = u16::from_be_bytes([msg[off + 8], msg[off + 9]]) as usize;
-    off += 10;
-    if off + rdlen > msg.len() || rdlen < 1 {
-        anyhow::bail!("bad RDATA");
-    }
-    let end = off + rdlen;
-    let mut out = Vec::new();
-    while off < end {
-        let slen = msg[off] as usize;
-        off += 1;
-        if off + slen > end {
-            anyhow::bail!("bad TXT string");
+    let mut off = 12usize;
+    for _ in 0..qdcount {
+        let (_, qend) = decode_qname(msg, off).ok_or_else(|| anyhow::anyhow!("bad question"))?;
+        if qend + 4 > msg.len() {
+            anyhow::bail!("bad question");
         }
-        out.push(String::from_utf8_lossy(&msg[off..off + slen]).into_owned());
-        off += slen;
+        off = qend + 4;
     }
-    if out.is_empty() {
-        anyhow::bail!("empty TXT RDATA");
+
+    let mut last_non_txt: Option<u16> = None;
+    for _ in 0..ancount {
+        let (_, next) =
+            decode_qname(msg, off).ok_or_else(|| anyhow::anyhow!("bad answer name"))?;
+        off = next;
+        if off + 10 > msg.len() {
+            anyhow::bail!("truncated answer");
+        }
+        let rtype = u16::from_be_bytes([msg[off], msg[off + 1]]);
+        let rdlen = u16::from_be_bytes([msg[off + 8], msg[off + 9]]) as usize;
+        off += 10;
+        if off + rdlen > msg.len() {
+            anyhow::bail!("bad RDATA");
+        }
+        if rtype != 16 {
+            last_non_txt = Some(rtype);
+            off += rdlen;
+            continue;
+        }
+        if rdlen < 1 {
+            anyhow::bail!("bad RDATA");
+        }
+        let end = off + rdlen;
+        let mut out = Vec::new();
+        while off < end {
+            let slen = msg[off] as usize;
+            off += 1;
+            if off + slen > end {
+                anyhow::bail!("bad TXT string");
+            }
+            out.push(String::from_utf8_lossy(&msg[off..off + slen]).into_owned());
+            off += slen;
+        }
+        if !out.is_empty() {
+            return Ok(out);
+        }
     }
-    Ok(out)
+    if let Some(rt) = last_non_txt {
+        anyhow::bail!("not TXT (type {rt})");
+    }
+    anyhow::bail!("empty TXT RDATA")
 }
 
 // ---------------------------------------------------------------------------
@@ -459,7 +495,7 @@ pub async fn send_wake(
     sock.connect(dns_server).await?;
     sock.send(&query).await?;
     let mut buf = [0u8; 512];
-    let _ = tokio::time::timeout(Duration::from_secs(3), sock.recv(&mut buf)).await;
+    let _ = tokio::time::timeout(BEACON_CLIENT_READ_TIMEOUT, sock.recv(&mut buf)).await;
     Ok(())
 }
 
@@ -485,14 +521,29 @@ pub async fn send_wake_provider(
     let nonce_hex = hex::encode(nonce);
     let name = format!("{pkey}.{sid}.{nonce_hex}.{zone}.");
     let query = build_txt_query(&name);
+    let expected_txid = [query[0], query[1]];
 
     let sock = UdpSocket::bind("0.0.0.0:0").await?;
     sock.connect(dns_server).await?;
     sock.send(&query).await?;
-    let mut buf = [0u8; 512];
-    let n = tokio::time::timeout(Duration::from_secs(3), sock.recv(&mut buf))
-        .await
-        .map_err(|_| anyhow::anyhow!("wake read timeout"))??;
+    let deadline = tokio::time::Instant::now() + BEACON_CLIENT_READ_TIMEOUT;
+    let mut buf = [0u8; 1500];
+    let n = loop {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if rem.is_zero() {
+            anyhow::bail!("wake read timeout");
+        }
+        let n = tokio::time::timeout(rem, sock.recv(&mut buf))
+            .await
+            .map_err(|_| anyhow::anyhow!("wake read timeout"))??;
+        if n < 12 || [buf[0], buf[1]] != expected_txid {
+            continue;
+        }
+        if (buf[2] & 0x80) == 0 {
+            continue;
+        }
+        break n;
+    };
     let strs = parse_txt_answer_all(&buf[..n])?;
     let spec = decode_answer_spec(&sid, &nonce_hex, &strs[0]).ok_or_else(|| {
         anyhow::anyhow!("wake answer: spec authentication failed for shortid {sid:?}")

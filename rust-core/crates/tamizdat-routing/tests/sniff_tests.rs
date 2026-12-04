@@ -172,3 +172,100 @@ async fn peek_stream_server_speaks_first_no_deadlock() {
 
     client_task.await.unwrap();
 }
+
+#[tokio::test]
+async fn buffered_stream_drop_aborts_pending_sniff_task() {
+    use std::io;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::task::{Context, Poll};
+    use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
+
+    struct DropFlagStream {
+        inner: DuplexStream,
+        dropped: Arc<AtomicBool>,
+    }
+    impl Drop for DropFlagStream {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::Release);
+        }
+    }
+    impl AsyncRead for DropFlagStream {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+    impl AsyncWrite for DropFlagStream {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    let (_client_kept_open, server) = tokio::io::duplex(1024);
+    let dropped = Arc::new(AtomicBool::new(false));
+    let wrapped = DropFlagStream {
+        inner: server,
+        dropped: Arc::clone(&dropped),
+    };
+
+    // Client sends nothing -> peek times out with background reader task Pending.
+    let (host, buffered, err) =
+        peek_stream_with_timeout(wrapped, default_sniffers(), Duration::from_millis(20)).await;
+    assert_eq!(host, None);
+    assert_eq!(err, Some(SniffError::NoData));
+    assert!(!dropped.load(Ordering::Acquire));
+
+    // Dropping BufferedStream must abort the background reader and release the inner stream.
+    drop(buffered);
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while !dropped.load(Ordering::Acquire) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("BufferedStream::drop must abort pending sniff reader task");
+}
+
+#[tokio::test]
+async fn peek_stream_reassembles_fragmented_tls_client_hello() {
+    let ch = build_tls_client_hello("fragmented.sni.example");
+    let (mut client, server) = tokio::io::duplex(4096);
+    let ch_expected = ch.clone();
+    tokio::spawn(async move {
+        // Split across TLS record header (< 5 bytes) and multiple body fragments.
+        let splits = [3usize, 12, 35.min(ch.len()), ch.len()];
+        let mut prev = 0;
+        for end in splits {
+            if end > prev {
+                client.write_all(&ch[prev..end]).await.unwrap();
+                prev = end;
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+        client.shutdown().await.unwrap();
+    });
+
+    let (host, mut buffered, err) =
+        peek_stream_with_timeout(server, default_sniffers(), Duration::from_secs(2)).await;
+    assert_eq!(err, None);
+    assert_eq!(host.as_deref(), Some("fragmented.sni.example"));
+
+    let mut replayed = Vec::new();
+    buffered.read_to_end(&mut replayed).await.unwrap();
+    assert_eq!(replayed, ch_expected);
+}

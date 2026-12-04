@@ -10,7 +10,7 @@ use serde::Deserialize;
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::credstore::{set_cookie_name, write_file_atomic_0600};
+use crate::credstore::{is_deleted_set_cookie, set_cookie_name, write_file_atomic_0600};
 use crate::olc::auth::{TELEMOST_DEFAULT_API_URL, TELEMOST_ROOM_PREFIX};
 
 pub const DEFAULT_TELEMOST_CONFERENCES_URL: &str =
@@ -59,12 +59,25 @@ pub fn classify_yandex_refresh_response(
             "yandex auth/update: status {status}"
         )));
     }
-    let has_session_rotation = set_cookies.iter().any(|sc| {
+    let is_session_cookie = |sc: &str| {
         matches!(
             set_cookie_name(sc),
             Some("Session_id" | "sessionid2" | "sessar")
         )
-    });
+    };
+    let deleted_session_cookie = set_cookies
+        .iter()
+        .any(|sc| is_session_cookie(sc) && is_deleted_set_cookie(sc));
+    let valid_cookies: Vec<String> = set_cookies
+        .into_iter()
+        .filter(|sc| !is_deleted_set_cookie(sc))
+        .collect();
+    let has_session_rotation = valid_cookies.iter().any(|sc| is_session_cookie(sc));
+    if deleted_session_cookie && !has_session_rotation {
+        return Err(ProviderCredError::LoginRequired(
+            "yandex auth/update cleared session cookie (empty/deleted/expired)".to_owned(),
+        ));
+    }
     if (300..400).contains(&status) {
         let loc = location.unwrap_or("").trim();
         let loc_lower = loc.to_ascii_lowercase();
@@ -79,7 +92,7 @@ pub fn classify_yandex_refresh_response(
             )));
         }
         if has_session_rotation || loc_lower.contains("telemost.yandex.") {
-            return Ok(set_cookies);
+            return Ok(valid_cookies);
         }
         return Err(ProviderCredError::LoginRequired(format!(
             "yandex auth/update: status {status} without rotated cookies (location={loc:?})"
@@ -87,7 +100,7 @@ pub fn classify_yandex_refresh_response(
     }
     if status == 200 {
         if has_session_rotation {
-            return Ok(set_cookies);
+            return Ok(valid_cookies);
         }
         return Err(ProviderCredError::LoginRequired(
             "yandex auth/update: 200 without rotated Session_id/sessionid2/sessar".to_owned(),
@@ -198,7 +211,7 @@ pub async fn create_telemost_room(
     url_override: Option<&str>,
 ) -> Result<String, ProviderCredError> {
     let Some(uid) = telemost_uid_from_cookie(cookie_header) else {
-        return Err(ProviderCredError::Other(
+        return Err(ProviderCredError::LoginRequired(
             "telemost: no Session_id uid in the cookie header".to_owned(),
         ));
     };

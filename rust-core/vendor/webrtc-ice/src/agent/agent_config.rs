@@ -155,6 +155,9 @@ pub struct AgentConfig {
 
     /// Include loopback addresses in the candidate list.
     pub include_loopback: bool,
+
+    /// Optional custom UDP DNS server (`ip` or `ip:port`) for STUN/TURN hostname resolution.
+    pub dns_server: Option<String>,
 }
 
 impl AgentConfig {

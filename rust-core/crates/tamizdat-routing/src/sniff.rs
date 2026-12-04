@@ -16,6 +16,7 @@ use parking_lot::Mutex;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf, ReadHalf, WriteHalf};
 use tokio::sync::oneshot;
+use tokio::task::AbortHandle;
 
 /// Maximum bytes read from the stream prefix during sniffing (4 KiB).
 pub const MAX_PEEK_BYTES: usize = 4096;
@@ -66,6 +67,15 @@ enum ReadState<S> {
 pub struct BufferedStream<S> {
     read_state: ReadState<S>,
     writer: WriteHalf<S>,
+    abort_handle: Option<AbortHandle>,
+}
+
+impl<S> Drop for BufferedStream<S> {
+    fn drop(&mut self) {
+        if let Some(handle) = self.abort_handle.take() {
+            handle.abort();
+        }
+    }
 }
 
 impl<S> Unpin for BufferedStream<S> {}
@@ -82,6 +92,7 @@ impl<S: AsyncRead + AsyncWrite> BufferedStream<S> {
                 read_err: None,
             }),
             writer,
+            abort_handle: None,
         }
     }
 }
@@ -97,9 +108,11 @@ impl<S: AsyncRead> AsyncRead for BufferedStream<S> {
                 ReadState::Pending(rx) => match Pin::new(rx).poll(cx) {
                     Poll::Pending => return Poll::Pending,
                     Poll::Ready(Ok(outcome)) => {
+                        self.abort_handle = None;
                         self.read_state = ReadState::Ready(outcome);
                     }
                     Poll::Ready(Err(_)) => {
+                        self.abort_handle = None;
                         return Poll::Ready(Err(io::Error::new(
                             io::ErrorKind::BrokenPipe,
                             "sniff background reader task cancelled",
@@ -159,6 +172,52 @@ where
     peek_stream_with_timeout(stream, sniffers, PEEK_TIMEOUT).await
 }
 
+/// Returns `true` when `buf` looks like an incomplete TLS ClientHello record
+/// or plain HTTP request header that may yield an SNI/Host with more bytes.
+fn needs_more_peek_bytes(buf: &[u8]) -> bool {
+    if buf.is_empty() || buf.len() >= MAX_PEEK_BYTES {
+        return false;
+    }
+    if buf[0] == 0x16 {
+        if tls_client_hello(buf).is_some() {
+            return false;
+        }
+        if buf.len() < 5 {
+            return true;
+        }
+        if buf[1] != 0x03 {
+            return false;
+        }
+        let record_len = u16::from_be_bytes([buf[3], buf[4]]) as usize;
+        let target = 5usize.saturating_add(record_len).min(MAX_PEEK_BYTES);
+        return buf.len() < target;
+    }
+    if http_host(buf).is_some() {
+        return false;
+    }
+    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+        return false;
+    }
+    if looks_like_http_method(buf) {
+        return true;
+    }
+    // Partial HTTP method prefix (e.g. "GE" or "PO" in first tiny TCP segment).
+    if buf.len() < 8 && buf.iter().all(|&b| b.is_ascii_uppercase()) {
+        const METHODS: &[&[u8]] = &[
+            b"GET ",
+            b"POST ",
+            b"HEAD ",
+            b"PUT ",
+            b"DELETE ",
+            b"OPTIONS ",
+            b"PATCH ",
+            b"CONNECT ",
+        ];
+        return METHODS.iter().any(|m| m.starts_with(buf));
+    }
+    false
+}
+
 /// Same as [`peek_stream`] with an explicit wait timeout (useful for tests).
 pub async fn peek_stream_with_timeout<S>(
     stream: S,
@@ -174,14 +233,53 @@ where
     let preview_writer = Arc::clone(&preview);
     let (notify_tx, notify_rx) = oneshot::channel::<()>();
 
-    tokio::spawn(async move {
-        let mut buf = vec![0u8; MAX_PEEK_BYTES];
-        let (n, read_err) = match reader.read(&mut buf).await {
-            Ok(n) => (n, None),
-            Err(e) => (0, Some(e)),
-        };
-        buf.truncate(n);
-        if n > 0 {
+    // Reserve a tiny margin inside the follow-up read budget so a stalled
+    // fragmented ClientHello flushes its partial prefix before the outer timeout.
+    let follow_up_budget = if timeout > Duration::from_millis(15) {
+        timeout - Duration::from_millis(5)
+    } else {
+        timeout
+    };
+    let follow_up_deadline = tokio::time::Instant::now() + follow_up_budget;
+
+    let join_handle = tokio::spawn(async move {
+        let mut buf = Vec::with_capacity(MAX_PEEK_BYTES.min(512));
+        let mut tmp = [0u8; MAX_PEEK_BYTES];
+        let mut read_err = None;
+
+        // First read has no internal timeout so server-speaks-first protocols
+        // (SSH/SMTP) can still complete after `WriteHalf` sends the banner.
+        match reader.read(&mut tmp).await {
+            Ok(0) => {}
+            Ok(n) => {
+                buf.extend_from_slice(&tmp[..n]);
+                // Keep reading fragments until a complete TLS ClientHello record
+                // or HTTP header is assembled (up to MAX_PEEK_BYTES) or deadline hits.
+                while needs_more_peek_bytes(&buf) {
+                    let now = tokio::time::Instant::now();
+                    if now >= follow_up_deadline {
+                        break;
+                    }
+                    let rem = MAX_PEEK_BYTES - buf.len();
+                    match tokio::time::timeout_at(follow_up_deadline, reader.read(&mut tmp[..rem]))
+                        .await
+                    {
+                        Ok(Ok(0)) => break,
+                        Ok(Ok(k)) => buf.extend_from_slice(&tmp[..k]),
+                        Ok(Err(e)) => {
+                            read_err = Some(e);
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+            Err(e) => {
+                read_err = Some(e);
+            }
+        }
+
+        if !buf.is_empty() {
             *preview_writer.lock() = Some(buf.clone());
         }
         let _ = notify_tx.send(());
@@ -192,25 +290,31 @@ where
             read_err,
         });
     });
+    let abort_handle = join_handle.abort_handle();
 
     // Wait up to `timeout` for the background read to produce bytes.
     // On timeout, the background read task keeps running on `ReadHalf` while
-    // `WriteHalf` is immediately writable on the returned `BufferedStream`.
+    // `WriteHalf` is immediately writable on the returned `BufferedStream`;
+    // dropping `BufferedStream` aborts the task so `S` is never leaked.
     let timed_out = tokio::time::timeout(timeout, notify_rx).await.is_err();
 
-    let read_state = if !timed_out {
+    let (read_state, kept_abort) = if !timed_out {
         match rx.await {
-            Ok(outcome) => ReadState::Ready(outcome),
+            Ok(outcome) => (ReadState::Ready(outcome), None),
             Err(_) => {
                 let (_, dead_rx) = oneshot::channel();
-                ReadState::Pending(dead_rx)
+                (ReadState::Pending(dead_rx), None)
             }
         }
     } else {
-        ReadState::Pending(rx)
+        (ReadState::Pending(rx), Some(abort_handle))
     };
 
-    let buffered = BufferedStream { read_state, writer };
+    let buffered = BufferedStream {
+        read_state,
+        writer,
+        abort_handle: kept_abort,
+    };
 
     let data = preview.lock().take().unwrap_or_default();
     if data.is_empty() {

@@ -785,3 +785,350 @@ async fn smux_low_memory_config_preserves_desktop_defaults_and_transfers_beyond_
     client.close();
     server.close();
 }
+
+#[test]
+fn crc32c_go_wire_parity_and_kcp_lane_corruption_drop() {
+    use parking_lot::Mutex;
+    use tamizdat_vks::olc::transport::common::{crc32c, KcpLane, WIRE_CRC_LEN};
+    use tokio::sync::mpsc;
+
+    // RFC 3720 / Go `crc32.Checksum([]byte("123456789"), crc32.MakeTable(crc32.Castagnoli))`
+    assert_eq!(crc32c(b"123456789"), 0xE306_9283);
+    assert_eq!(crc32c(b""), 0x0000_0000);
+
+    let (tx_a, mut rx_a) = mpsc::channel::<Vec<u8>>(64);
+    let (tx_b, _rx_b) = mpsc::channel::<Vec<u8>>(64);
+    let received: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+    let recv_cb = Arc::clone(&received);
+
+    let hdr = vec![0xAAu8; 36];
+    let sender = KcpLane::start(tx_a, Arc::new(|_| {}), hdr.clone(), 1000, 512);
+    let receiver = KcpLane::start(
+        tx_b,
+        Arc::new(move |msg| recv_cb.lock().push(msg.to_vec())),
+        hdr.clone(),
+        1000,
+        512,
+    );
+
+    sender.send(b"go-parity-kcp-payload").expect("kcp send");
+    let frame = rx_a.try_recv().expect("emitted kcp frame");
+    assert!(frame.len() > hdr.len() + WIRE_CRC_LEN);
+    assert_eq!(&frame[..hdr.len()], hdr.as_slice());
+
+    // Wire layout matches Go kcpconn.go: [epochHdr][kcp_pkt][CRC32C_BE(kcp_pkt)]
+    let wire_payload = &frame[hdr.len()..];
+    let kcp_body = &wire_payload[..wire_payload.len() - WIRE_CRC_LEN];
+    let wire_crc = u32::from_be_bytes(
+        wire_payload[wire_payload.len() - WIRE_CRC_LEN..]
+            .try_into()
+            .expect("4"),
+    );
+    assert_eq!(wire_crc, crc32c(kcp_body));
+
+    // Flip 1 bit -> receiver must drop without feeding KCP
+    let mut corrupted = wire_payload.to_vec();
+    corrupted[0] ^= 0x01;
+    receiver.deliver(&corrupted);
+    assert!(received.lock().is_empty(), "corrupt packet must be dropped");
+
+    // Truncated packet (<4 bytes) must also be dropped
+    receiver.deliver(&[1, 2, 3]);
+    assert!(received.lock().is_empty());
+
+    // Unmodified wire payload delivers cleanly
+    receiver.deliver(wire_payload);
+    assert_eq!(
+        received.lock().as_slice(),
+        &[b"go-parity-kcp-payload".to_vec()]
+    );
+}
+
+#[test]
+fn goolom_srtp_replay_window_and_vp8_max_sample_bytes() {
+    use tamizdat_vks::olc::engine::goolom::{GoolomSession, SRTP_REPLAY_PROTECTION_WINDOW};
+    use tamizdat_vks::olc::transport::vp8channel::MAX_SAMPLE_BYTES;
+
+    const {
+        assert!(SRTP_REPLAY_PROTECTION_WINDOW >= 8_192);
+    }
+    assert_eq!(MAX_SAMPLE_BYTES, 4_600);
+    // Ensure SettingEngine builder succeeds cleanly for both UDP+TCP and TCP-only modes.
+    let _se_default = GoolomSession::build_setting_engine(false);
+    let _se_tcp = GoolomSession::build_setting_engine(true);
+}
+
+#[test]
+fn goolom_rtp_reorder_buffer_and_vp8_assembler_recover_reordering_loss_and_cap() {
+    use bytes::Bytes;
+    use tamizdat_vks::olc::engine::goolom::{
+        RtpReorderBuffer, Vp8FrameAssembler, MAX_ASSEMBLED_FRAME_SIZE,
+    };
+    use webrtc::rtp::header::Header as RtpHeader;
+    use webrtc::rtp::packet::Packet as RtpPacket;
+
+    fn make_vp8_rtp(seq: u16, start: bool, marker: bool, data: &[u8]) -> RtpPacket {
+        let mut payload = Vec::with_capacity(1 + data.len());
+        // VP8 payload descriptor: S=0x10 for start of partition 0, else 0x00
+        payload.push(if start { 0x10 } else { 0x00 });
+        payload.extend_from_slice(data);
+        RtpPacket {
+            header: RtpHeader {
+                sequence_number: seq,
+                marker,
+                ..Default::default()
+            },
+            payload: Bytes::from(payload),
+        }
+    }
+
+    let mut reorder = RtpReorderBuffer::new(16, Duration::from_millis(100));
+    let mut asm = Vp8FrameAssembler::new(MAX_ASSEMBLED_FRAME_SIZE);
+    let mut frames = Vec::new();
+    let t0 = Instant::now();
+
+    // Out-of-order 3-packet frame across u16 wraparound: 65535, 1, 0
+    for pkt in [
+        make_vp8_rtp(65535, true, false, b"AAA"),
+        make_vp8_rtp(1, false, true, b"CCC"),
+        make_vp8_rtp(0, false, false, b"BBB"),
+    ] {
+        reorder.push(pkt, t0, |ordered| {
+            if let Some(f) = asm.process_rtp(&ordered) {
+                frames.push(f);
+            }
+        });
+    }
+    assert_eq!(frames, vec![b"AAABBBCCC".to_vec()]);
+
+    // Permanent hole at seq=2 (SFU frame thinning): seq=3 arrives at t0, seq=4 at t0+150ms
+    // skips lost seq=2 and delivers clean new frame starting at seq=3..4.
+    reorder.push(make_vp8_rtp(3, true, false, b"NEW1"), t0, |ordered| {
+        if let Some(f) = asm.process_rtp(&ordered) {
+            frames.push(f);
+        }
+    });
+    assert_eq!(frames.len(), 1, "still waiting inside hole_wait");
+
+    reorder.push(
+        make_vp8_rtp(4, false, true, b"NEW2"),
+        t0 + Duration::from_millis(150),
+        |ordered| {
+            if let Some(f) = asm.process_rtp(&ordered) {
+                frames.push(f);
+            }
+        },
+    );
+    assert_eq!(frames.len(), 2);
+    assert_eq!(frames[1], b"NEW1NEW2".to_vec());
+
+    // Cap enforcement: missing marker must not grow frame_buf beyond max_frame_size
+    let mut small_asm = Vp8FrameAssembler::new(8);
+    assert!(small_asm
+        .process_rtp(&make_vp8_rtp(10, true, false, b"12345"))
+        .is_none());
+    assert!(small_asm
+        .process_rtp(&make_vp8_rtp(11, false, true, b"67890"))
+        .is_none());
+    // Subsequent valid frame recovers cleanly (VP8 depacketizer requires >=4-byte RTP payload)
+    assert_eq!(
+        small_asm.process_rtp(&make_vp8_rtp(12, true, true, b"OKAY")),
+        Some(b"OKAY".to_vec())
+    );
+}
+
+#[tokio::test]
+async fn vp8channel_epoch_change_resets_kcp_for_restarted_peer_sn0() {
+    use parking_lot::Mutex;
+    use tamizdat_vks::olc::transport::common::KcpLane;
+    use tamizdat_vks::olc::transport::vp8channel;
+    use tokio::sync::mpsc;
+
+    let room = "vp8-epoch-kcp-reset-test";
+    tamizdat_vks::olc::engine::builtin::clear_loopback_room(room);
+
+    let received: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+    let recv_cb = Arc::clone(&received);
+
+    let tr = vp8channel::new_transport(TransportConfig {
+        provider: "builtin".to_owned(),
+        room_url: room.to_owned(),
+        channel_id: "chan-vp8-kcp-reset".to_owned(),
+        options: TransportOptions::Vp8(vp8channel::Options {
+            auto_confirm_targeted: true,
+            fps: 60,
+            ..Default::default()
+        }),
+        on_data: Some(Arc::new(move |data| {
+            recv_cb.lock().push(data.to_vec());
+        })),
+        ..Default::default()
+    })
+    .await
+    .expect("vp8 transport");
+
+    let peer_session = open_loopback_session(EngineConfig {
+        url: room.to_owned(),
+        ..Default::default()
+    });
+    tr.connect().await.expect("tr connect");
+    peer_session.connect().await.expect("peer connect");
+
+    let tok = binding_token("chan-vp8-kcp-reset", room);
+    let client_ep = u32::from_str_radix(&tr.local_peer_id(), 16).expect("client_ep");
+
+    // Server incarnation 1 (epoch 0x1111_0001) sends multiple KCP messages advancing rcv_nxt > 0
+    let (tx1, mut rx1) = mpsc::channel::<Vec<u8>>(64);
+    let srv1 = KcpLane::start(
+        tx1,
+        Arc::new(|_| {}),
+        vp8_hdr(tok, 0x1111_0001, client_ep).to_vec(),
+        1000,
+        512,
+    );
+    srv1.send(b"incarnation-1-msg-0").expect("send 1a");
+    srv1.send(b"incarnation-1-msg-1").expect("send 1b");
+    while let Ok(pkt) = rx1.try_recv() {
+        peer_session
+            .write_video_sample("video/VP8", &pkt, Duration::from_millis(16))
+            .expect("write srv1");
+    }
+
+    // Server restarts -> new incarnation 2 (epoch 0x2222_0002) starts fresh at KCP sn=0
+    let (tx2, mut rx2) = mpsc::channel::<Vec<u8>>(64);
+    let srv2 = KcpLane::start(
+        tx2,
+        Arc::new(|_| {}),
+        vp8_hdr(tok, 0x2222_0002, client_ep).to_vec(),
+        1000,
+        512,
+    );
+    srv2.send(b"incarnation-2-after-restart").expect("send 2");
+    while let Ok(pkt) = rx2.try_recv() {
+        peer_session
+            .write_video_sample("video/VP8", &pkt, Duration::from_millis(16))
+            .expect("write srv2");
+    }
+
+    let msgs = received.lock().clone();
+    assert!(
+        msgs.contains(&b"incarnation-1-msg-0".to_vec()),
+        "missing msg from incarnation 1: {msgs:?}"
+    );
+    assert!(
+        msgs.contains(&b"incarnation-2-after-restart".to_vec()),
+        "restarted peer sn=0 stalled instead of resetting KCP: {msgs:?}"
+    );
+
+    let _ = tr.close();
+    let _ = peer_session.close();
+    tamizdat_vks::olc::engine::builtin::clear_loopback_room(room);
+}
+
+#[tokio::test]
+async fn stun_tcp_conn_is_cancel_safe_wakes_on_close_and_validates_stun_alignment() {
+    use webrtc::ice::stun_tcp_conn::StunTcpConn;
+    use webrtc::util::Conn;
+
+    let local: SocketAddr = "127.0.0.1:11111".parse().expect("sa");
+    let remote: SocketAddr = "127.0.0.1:22222".parse().expect("sa");
+
+    // 1. Cancel-safety across partial reads: cancel recv() mid-frame, then finish writing frame.
+    let (client_io, mut server_io) = tokio::io::duplex(4096);
+    let conn = Arc::new(StunTcpConn::new(client_io, local, remote));
+
+    // Build a valid 24-byte STUN Binding Request (20B header + 4B attribute)
+    let mut stun_pkt = vec![0u8; 24];
+    stun_pkt[0..2].copy_from_slice(&[0x00, 0x01]);
+    stun_pkt[2..4].copy_from_slice(&4u16.to_be_bytes());
+    stun_pkt[4..8].copy_from_slice(&[0x21, 0x12, 0xA4, 0x42]);
+    stun_pkt[8..20].copy_from_slice(&[0x55; 12]);
+    stun_pkt[20..24].copy_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+
+    server_io.write_all(&stun_pkt[..10]).await.expect("part1");
+    let mut buf = vec![0u8; 1024];
+    let timed_out = tokio::time::timeout(Duration::from_millis(40), conn.recv(&mut buf)).await;
+    assert!(timed_out.is_err(), "partial frame should still wait");
+
+    // Now write the remaining 14 bytes: next recv() must assemble the intact 24-byte frame!
+    server_io.write_all(&stun_pkt[10..]).await.expect("part2");
+    let n = tokio::time::timeout(Duration::from_secs(1), conn.recv(&mut buf))
+        .await
+        .expect("recv after cancel")
+        .expect("ok");
+    assert_eq!(&buf[..n], stun_pkt.as_slice());
+
+    // 2. Close immediately wakes a blocked recv() without waiting on peer EOF
+    let conn_r = Arc::clone(&conn);
+    let reader = tokio::spawn(async move {
+        let mut b = vec![0u8; 256];
+        conn_r.recv(&mut b).await
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    conn.close().await.expect("close");
+    let res = tokio::time::timeout(Duration::from_secs(1), reader)
+        .await
+        .expect("close must wake blocked recv")
+        .expect("join");
+    assert!(res.is_err(), "recv must error after close()");
+
+    // 3. Misaligned STUN body_len (% 4 != 0) must be rejected
+    let (c2, mut s2) = tokio::io::duplex(4096);
+    let conn2 = StunTcpConn::new(c2, local, remote);
+    let mut bad_stun = vec![0u8; 23];
+    bad_stun[0..2].copy_from_slice(&[0x00, 0x01]);
+    bad_stun[2..4].copy_from_slice(&3u16.to_be_bytes()); // not a multiple of 4!
+    bad_stun[4..8].copy_from_slice(&[0x21, 0x12, 0xA4, 0x42]);
+    s2.write_all(&bad_stun).await.expect("write bad stun");
+    let mut b2 = vec![0u8; 256];
+    let err = conn2.recv(&mut b2).await;
+    assert!(err.is_err(), "non-4-byte-aligned STUN body must fail");
+}
+
+#[tokio::test]
+async fn protect_custom_udp_dns_resolver_handles_compression_and_txid_validation() {
+    use std::net::{IpAddr, Ipv4Addr};
+    use tamizdat_vks::olc::protect::resolve_via_dns_server;
+    use tokio::net::UdpSocket;
+
+    let server = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
+    let addr = server.local_addr().expect("addr");
+
+    let srv = tokio::spawn(async move {
+        for _ in 0..2 {
+            let mut req = [0u8; 512];
+            let (n, peer) = server.recv_from(&mut req).await.expect("recv");
+            let txid = [req[0], req[1]];
+            let (_, qend) = tamizdat_vks::beacon_dns::decode_qname(&req[..n], 12).expect("qname");
+            let qtype = u16::from_be_bytes([req[qend], req[qend + 1]]);
+
+            // First emit a spoofed packet with mismatched TXID that client must ignore
+            let mut wrong_txid = vec![txid[0].wrapping_add(1), txid[1], 0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0];
+            wrong_txid.extend_from_slice(&req[12..qend + 4]);
+            let _ = server.send_to(&wrong_txid, peer).await;
+
+            let mut resp = Vec::new();
+            resp.extend_from_slice(&txid);
+            resp.extend_from_slice(&[0x81, 0x80, 0x00, 0x01]); // QR=1, RCODE=0, QD=1
+            if qtype == 1 {
+                resp.extend_from_slice(&[0x00, 0x01, 0x00, 0x00, 0x00, 0x00]); // AN=1
+                resp.extend_from_slice(&req[12..qend + 4]);
+                // Answer name uses 0xC0 0x0C compression pointer back to question
+                resp.extend_from_slice(&[
+                    0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x04,
+                    198, 51, 100, 77,
+                ]);
+            } else {
+                resp.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x00]); // AN=0
+                resp.extend_from_slice(&req[12..qend + 4]);
+            }
+            server.send_to(&resp, peer).await.expect("send");
+        }
+    });
+
+    let ips = resolve_via_dns_server("cloud-api.yandex.test", &addr.to_string())
+        .await
+        .expect("custom UDP DNS resolve");
+    assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77))]);
+    let _ = srv.await;
+}

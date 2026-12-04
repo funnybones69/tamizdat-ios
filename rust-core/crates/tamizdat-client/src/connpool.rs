@@ -18,6 +18,7 @@ use std::time::Duration;
 use tamizdat_core::telemetry::global_telemetry;
 use thiserror::Error;
 use tokio::sync::watch;
+use tokio::time::MissedTickBehavior;
 
 use crate::dial::{now_unix_ns, randomized_bytes_soft_cap, PoolTransport};
 
@@ -110,9 +111,18 @@ impl<T: PoolTransport> Inner<T> {
         cap
     }
 
-    fn prune_closed(&mut self) -> bool {
+    fn prune_closed_or_empty_draining(&mut self) -> bool {
         let before = self.transports.len();
-        self.transports.retain(|t| !t.is_closed());
+        self.transports.retain(|t| {
+            if t.is_closed() {
+                return false;
+            }
+            if t.is_draining() && t.stream_count() == 0 {
+                t.close();
+                return false;
+            }
+            true
+        });
         self.transports.len() != before
     }
 
@@ -152,7 +162,11 @@ impl<T: PoolTransport> Inner<T> {
                 continue;
             }
             if t.is_draining() {
-                kept.push(t);
+                if t.stream_count() == 0 {
+                    t.close();
+                } else {
+                    kept.push(t);
+                }
                 continue;
             }
             if usable < self.max_transports {
@@ -168,6 +182,42 @@ impl<T: PoolTransport> Inner<T> {
             }
         }
         self.transports = kept;
+    }
+}
+
+/// Cancel-safe RAII guard ensuring `Inner::creating` is always decremented if
+/// `get_transport()` or `top_up()` is cancelled or panics while awaiting `factory`.
+struct CreatingGuard<'a, T> {
+    inner: &'a Mutex<Inner<T>>,
+    active: bool,
+}
+
+impl<'a, T> CreatingGuard<'a, T> {
+    fn new(inner: &'a Mutex<Inner<T>>) -> Self {
+        Self {
+            inner,
+            active: true,
+        }
+    }
+
+    fn finish_and_read_soft_cap(&mut self) -> i64 {
+        let mut inner = self.inner.lock().unwrap();
+        if self.active {
+            inner.creating = inner.creating.saturating_sub(1);
+            self.active = false;
+        }
+        inner.bytes_soft_cap
+    }
+}
+
+impl<T> Drop for CreatingGuard<'_, T> {
+    fn drop(&mut self) {
+        if self.active {
+            if let Ok(mut inner) = self.inner.lock() {
+                inner.creating = inner.creating.saturating_sub(1);
+            }
+            self.active = false;
+        }
     }
 }
 
@@ -206,28 +256,36 @@ impl<T: PoolTransport> ConnPool<T> {
         });
 
         if cfg.start_background_tasks {
-            let p1 = Arc::clone(&pool);
+            let p1 = Arc::downgrade(&pool);
             let mut rx1 = stop_rx.clone();
             tokio::spawn(async move {
                 let mut tick = tokio::time::interval(Duration::from_secs(60));
+                tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
                 tick.tick().await;
                 loop {
                     tokio::select! {
                         _ = rx1.changed() => { if *rx1.borrow() { return; } }
-                        _ = tick.tick() => { p1.cleanup(); }
+                        _ = tick.tick() => {
+                            let Some(pool) = p1.upgrade() else { return; };
+                            pool.cleanup();
+                        }
                     }
                 }
             });
 
-            let p2 = Arc::clone(&pool);
+            let p2 = Arc::downgrade(&pool);
             let mut rx2 = stop_rx;
             tokio::spawn(async move {
                 let mut tick = tokio::time::interval(Duration::from_secs(5));
+                tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
                 tick.tick().await;
                 loop {
                     tokio::select! {
                         _ = rx2.changed() => { if *rx2.borrow() { return; } }
-                        _ = tick.tick() => { p2.top_up().await; }
+                        _ = tick.tick() => {
+                            let Some(pool) = p2.upgrade() else { return; };
+                            pool.top_up().await;
+                        }
                     }
                 }
             });
@@ -256,9 +314,11 @@ impl<T: PoolTransport> ConnPool<T> {
             new_min > old_min || new_max > old_max
         };
         if should_top_up {
-            let pool = Arc::clone(self);
+            let pool = Arc::downgrade(self);
             tokio::spawn(async move {
-                pool.top_up().await;
+                if let Some(pool) = pool.upgrade() {
+                    pool.top_up().await;
+                }
             });
         }
     }
@@ -266,6 +326,19 @@ impl<T: PoolTransport> ConnPool<T> {
     pub fn bounds(&self) -> (usize, usize) {
         let inner = self.inner.lock().unwrap();
         (inner.min_transports, inner.max_transports)
+    }
+
+    /// Reserve a stream slot on an already-open healthy transport without
+    /// dialing a new one and without refreshing `last_active_unix_ns`.
+    pub fn get_existing_transport_no_touch(&self) -> Option<Arc<T>> {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.closed {
+            return None;
+        }
+        if inner.prune_closed_or_empty_draining() {
+            inner.update_gauges();
+        }
+        inner.reserve_round_robin()
     }
 
     /// Acquire a transport with a reserved stream slot, dialing a fresh one
@@ -291,34 +364,11 @@ impl<T: PoolTransport> ConnPool<T> {
                     if inner.transports.len() + inner.creating >= cap {
                         if inner.creating > 0 {
                             Action::WaitCreating
-                        } else if inner.prune_closed() {
+                        } else if inner.prune_closed_or_empty_draining() {
                             inner.update_gauges();
                             let cap = inner.effective_capacity();
                             if inner.transports.len() + inner.creating < cap {
                                 Action::Retry
-                            } else {
-                                Action::Err(PoolError::Backpressure(cap))
-                            }
-                        } else if inner.max_transports == 1 {
-                            let before = inner.transports.len();
-                            inner.transports.retain(|t| {
-                                if t.is_closed() {
-                                    return false;
-                                }
-                                if t.is_draining() && t.stream_count() == 0 {
-                                    t.close();
-                                    return false;
-                                }
-                                true
-                            });
-                            if inner.transports.len() != before {
-                                inner.update_gauges();
-                                let cap = inner.effective_capacity();
-                                if inner.transports.len() + inner.creating < cap {
-                                    Action::Retry
-                                } else {
-                                    Action::Err(PoolError::Backpressure(cap))
-                                }
                             } else {
                                 Action::Err(PoolError::Backpressure(cap))
                             }
@@ -343,12 +393,9 @@ impl<T: PoolTransport> ConnPool<T> {
                 Action::Retry => continue,
                 Action::Err(e) => return Err(e),
                 Action::Create => {
+                    let mut creating_guard = CreatingGuard::new(&self.inner);
                     let created = (self.factory)().await;
-                    let soft_cap = {
-                        let mut inner = self.inner.lock().unwrap();
-                        inner.creating = inner.creating.saturating_sub(1);
-                        inner.bytes_soft_cap
-                    };
+                    let soft_cap = creating_guard.finish_and_read_soft_cap();
                     let t = created.map_err(PoolError::Dial)?;
                     t.set_bytes_soft_cap(randomized_bytes_soft_cap(soft_cap));
                     if !t.reserve_stream_slot() {
@@ -423,7 +470,7 @@ impl<T: PoolTransport> ConnPool<T> {
                 if inner.closed {
                     return;
                 }
-                if inner.prune_closed() {
+                if inner.prune_closed_or_empty_draining() {
                     inner.update_gauges();
                 }
                 let alive = inner
@@ -443,12 +490,9 @@ impl<T: PoolTransport> ConnPool<T> {
             if !should_create {
                 return;
             }
+            let mut creating_guard = CreatingGuard::new(&self.inner);
             let created = (self.factory)().await;
-            let soft_cap = {
-                let mut inner = self.inner.lock().unwrap();
-                inner.creating = inner.creating.saturating_sub(1);
-                inner.bytes_soft_cap
-            };
+            let soft_cap = creating_guard.finish_and_read_soft_cap();
             let Ok(t) = created else {
                 return;
             };
@@ -639,5 +683,85 @@ mod tests {
         pool.resize(1, 1);
         assert_eq!(pool.bounds(), (1, 1));
         assert_eq!(pool.transport_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn cancelled_get_transport_and_top_up_do_not_leak_creating_counter() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        let factory: TransportFactory<FakeTransport> = Arc::new(move || {
+            let n = c.fetch_add(1, Ordering::AcqRel) + 1;
+            Box::pin(async move {
+                if n <= 2 {
+                    // Hang forever on the first two dial attempts so callers time out & cancel.
+                    std::future::pending::<()>().await;
+                }
+                Ok(FakeTransport::new(n, 4))
+            })
+        });
+
+        let pool = ConnPool::new(
+            PoolConfig {
+                min_transports: 1,
+                max_transports: 1,
+                start_background_tasks: false,
+                ..PoolConfig::default()
+            },
+            factory,
+        );
+
+        // Cancel get_transport() mid-dial.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), pool.get_transport())
+                .await
+                .is_err()
+        );
+        // Cancel top_up() mid-dial.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), pool.top_up())
+                .await
+                .is_err()
+        );
+
+        // Next get_transport() MUST NOT wedge in WaitCreating; it dials transport #3 cleanly.
+        let t = tokio::time::timeout(Duration::from_secs(1), pool.get_transport())
+            .await
+            .expect("ConnPool wedged in WaitCreating after cancelled dial")
+            .unwrap();
+        assert_eq!(t.id, 3);
+        assert_eq!(pool.transport_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn empty_draining_transport_pruned_at_multi_transport_cap() {
+        let next_id = Arc::new(AtomicUsize::new(1));
+        let n = next_id.clone();
+        let factory: TransportFactory<FakeTransport> = Arc::new(move || {
+            let id = n.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async move { Ok(FakeTransport::new(id, 1)) })
+        });
+        let pool = ConnPool::new(
+            PoolConfig {
+                min_transports: 2,
+                max_transports: 2,
+                start_background_tasks: false,
+                ..PoolConfig::default()
+            },
+            factory,
+        );
+
+        let t1 = pool.get_transport().await.unwrap();
+        let t2 = pool.get_transport().await.unwrap();
+        t1.mark_draining();
+        t2.mark_draining();
+        t1.release_stream_slot(); // empty draining slot under max_transports = 2
+
+        let t3 = pool
+            .get_transport()
+            .await
+            .expect("empty draining transport should be pruned at max_transports > 1");
+        assert_eq!(t3.id, 3);
+        assert!(t1.is_closed());
+        assert_eq!(pool.transport_count(), 2);
     }
 }

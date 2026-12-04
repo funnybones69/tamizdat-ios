@@ -5,6 +5,8 @@
 //! (`ExtractSessionID`), `auth_extension.go` (`ExtractX25519FromKeyShare`),
 //! `sni_parse.go` (`parseSNIFromClientHello`), and `cert_padding.go`.
 
+use std::borrow::Cow;
+
 use thiserror::Error;
 
 pub mod cert_padding;
@@ -99,26 +101,83 @@ pub fn split_record(record: &[u8]) -> Result<(u8, &[u8]), TlsParseError> {
     ))
 }
 
-/// Strip optional TLS record header (0x16) and handshake header (0x01),
-/// returning the ClientHello body starting at `legacy_version`.
-pub fn client_hello_body(data: &[u8]) -> Result<&[u8], TlsParseError> {
+/// Strip optional TLS record header(s) (0x16) and handshake header (0x01),
+/// reassembling consecutive handshake records when a TLS 1.3 ClientHello spans
+/// multiple records, and returning the ClientHello body starting at `legacy_version`.
+pub fn client_hello_body(data: &[u8]) -> Result<Cow<'_, [u8]>, TlsParseError> {
     if data.is_empty() {
         return Err(TlsParseError::Empty);
     }
-    let mut rest = data;
-    if rest[0] == TLS_HANDSHAKE_CONTENT_TYPE {
-        if rest.len() < TLS_RECORD_HEADER_LEN {
-            return Err(TlsParseError::HeaderTooShort(rest.len()));
+
+    if data[0] != TLS_HANDSHAKE_CONTENT_TYPE {
+        return parse_handshake_body(data).map(Cow::Borrowed);
+    }
+
+    let (_, first_len) = parse_record_header(data)?;
+    if data.len() < TLS_RECORD_HEADER_LEN + first_len {
+        return Err(TlsParseError::RecordTruncated {
+            need: TLS_RECORD_HEADER_LEN + first_len,
+            have: data.len(),
+        });
+    }
+    let first_payload = &data[TLS_RECORD_HEADER_LEN..TLS_RECORD_HEADER_LEN + first_len];
+    let mut tail = &data[TLS_RECORD_HEADER_LEN + first_len..];
+
+    // Fast path: entire ClientHello fits in the first TLS record (zero allocation).
+    if !first_payload.is_empty() {
+        if first_payload[0] != 0x01 {
+            return Ok(Cow::Borrowed(first_payload));
         }
-        let record_len = u16::from_be_bytes([rest[3], rest[4]]) as usize;
-        if rest.len() < TLS_RECORD_HEADER_LEN + record_len {
+        if first_payload.len() >= 4 {
+            let hs_len = handshake_body_len(first_payload);
+            if first_payload.len() >= 4 + hs_len {
+                return Ok(Cow::Borrowed(&first_payload[4..4 + hs_len]));
+            }
+        }
+    }
+
+    // Multi-record reassembly: gather consecutive 0x16 handshake records until
+    // the 4-byte handshake header + `hs_len` bytes are complete.
+    let mut assembled = Vec::with_capacity(first_payload.len() + tail.len().min(MAX_RECORD_LEN));
+    assembled.extend_from_slice(first_payload);
+
+    while needs_more_handshake_bytes(&assembled) {
+        if tail.is_empty() {
+            break;
+        }
+        let (_, rec_len) = parse_record_header(tail)?;
+        if tail.len() < TLS_RECORD_HEADER_LEN + rec_len {
             return Err(TlsParseError::RecordTruncated {
-                need: TLS_RECORD_HEADER_LEN + record_len,
-                have: rest.len(),
+                need: TLS_RECORD_HEADER_LEN + rec_len,
+                have: tail.len(),
             });
         }
-        rest = &rest[TLS_RECORD_HEADER_LEN..TLS_RECORD_HEADER_LEN + record_len];
+        assembled.extend_from_slice(&tail[TLS_RECORD_HEADER_LEN..TLS_RECORD_HEADER_LEN + rec_len]);
+        tail = &tail[TLS_RECORD_HEADER_LEN + rec_len..];
     }
+
+    let body = parse_handshake_body(&assembled)?;
+    Ok(Cow::Owned(body.to_vec()))
+}
+
+fn handshake_body_len(buf: &[u8]) -> usize {
+    ((buf[1] as usize) << 16) | ((buf[2] as usize) << 8) | (buf[3] as usize)
+}
+
+fn needs_more_handshake_bytes(buf: &[u8]) -> bool {
+    if buf.is_empty() {
+        return true;
+    }
+    if buf[0] != 0x01 {
+        return false;
+    }
+    if buf.len() < 4 {
+        return true;
+    }
+    buf.len() < 4 + handshake_body_len(buf)
+}
+
+fn parse_handshake_body(rest: &[u8]) -> Result<&[u8], TlsParseError> {
     if rest.is_empty() {
         return Err(TlsParseError::Empty);
     }
@@ -126,7 +185,7 @@ pub fn client_hello_body(data: &[u8]) -> Result<&[u8], TlsParseError> {
         if rest.len() < 4 {
             return Err(TlsParseError::HandshakeHeaderTooShort);
         }
-        let hs_len = ((rest[1] as usize) << 16) | ((rest[2] as usize) << 8) | (rest[3] as usize);
+        let hs_len = handshake_body_len(rest);
         if rest.len() < 4 + hs_len {
             return Err(TlsParseError::HandshakeTruncated);
         }
@@ -136,7 +195,7 @@ pub fn client_hello_body(data: &[u8]) -> Result<&[u8], TlsParseError> {
 }
 
 /// Extract the `legacy_session_id` bytes from a raw ClientHello (record,
-/// handshake message, or body).
+/// multi-record sequence, handshake message, or body).
 pub fn extract_session_id(client_hello: &[u8]) -> Result<Vec<u8>, TlsParseError> {
     let body = client_hello_body(client_hello)?;
     if body.len() < 35 {
@@ -150,54 +209,64 @@ pub fn extract_session_id(client_hello: &[u8]) -> Result<Vec<u8>, TlsParseError>
 }
 
 /// Advance past fixed ClientHello header fields and return the raw extensions slice.
-fn client_hello_extensions(payload: &[u8]) -> Result<&[u8], TlsParseError> {
-    let mut body = client_hello_body(payload)?;
+fn client_hello_extensions(payload: &[u8]) -> Result<Cow<'_, [u8]>, TlsParseError> {
+    let body_cow = client_hello_body(payload)?;
+    let (start, end) = extensions_range(&body_cow)?;
+    Ok(match body_cow {
+        Cow::Borrowed(slice) => Cow::Borrowed(&slice[start..end]),
+        Cow::Owned(vec) => Cow::Owned(vec[start..end].to_vec()),
+    })
+}
+
+fn extensions_range(body: &[u8]) -> Result<(usize, usize), TlsParseError> {
+    let mut off = 0usize;
     if body.len() < 34 {
         return Err(TlsParseError::BodyHeaderTruncated);
     }
-    body = &body[34..];
+    off += 34;
 
-    if body.is_empty() {
+    if off >= body.len() {
         return Err(TlsParseError::BodySessionLenMissing);
     }
-    let sid_len = body[0] as usize;
-    if body.len() < 1 + sid_len {
+    let sid_len = body[off] as usize;
+    if body.len() < off + 1 + sid_len {
         return Err(TlsParseError::BodySessionTruncated);
     }
-    body = &body[1 + sid_len..];
+    off += 1 + sid_len;
 
-    if body.len() < 2 {
+    if body.len() < off + 2 {
         return Err(TlsParseError::CipherSuitesLenMissing);
     }
-    let cs_len = u16::from_be_bytes([body[0], body[1]]) as usize;
-    if body.len() < 2 + cs_len {
+    let cs_len = u16::from_be_bytes([body[off], body[off + 1]]) as usize;
+    if body.len() < off + 2 + cs_len {
         return Err(TlsParseError::CipherSuitesTruncated);
     }
-    body = &body[2 + cs_len..];
+    off += 2 + cs_len;
 
-    if body.is_empty() {
+    if off >= body.len() {
         return Err(TlsParseError::CompressionLenMissing);
     }
-    let cm_len = body[0] as usize;
-    if body.len() < 1 + cm_len {
+    let cm_len = body[off] as usize;
+    if body.len() < off + 1 + cm_len {
         return Err(TlsParseError::CompressionTruncated);
     }
-    body = &body[1 + cm_len..];
+    off += 1 + cm_len;
 
-    if body.len() < 2 {
+    if body.len() < off + 2 {
         return Err(TlsParseError::ExtensionsLenMissing);
     }
-    let ext_len = u16::from_be_bytes([body[0], body[1]]) as usize;
-    if body.len() < 2 + ext_len {
+    let ext_len = u16::from_be_bytes([body[off], body[off + 1]]) as usize;
+    if body.len() < off + 2 + ext_len {
         return Err(TlsParseError::ExtensionsTruncated);
     }
-    Ok(&body[2..2 + ext_len])
+    Ok((off + 2, off + 2 + ext_len))
 }
 
 /// Extract the first DNS `host_name` from the TLS `server_name` extension
 /// (trimmed and ASCII-lowercased), returning `None` if absent or malformed.
 pub fn extract_sni(payload: &[u8]) -> Option<String> {
-    let mut exts = client_hello_extensions(payload).ok()?;
+    let exts_cow = client_hello_extensions(payload).ok()?;
+    let mut exts = exts_cow.as_ref();
     while exts.len() >= 4 {
         let ext_type = u16::from_be_bytes([exts[0], exts[1]]);
         let data_len = u16::from_be_bytes([exts[2], exts[3]]) as usize;
@@ -245,7 +314,8 @@ pub fn extract_sni(payload: &[u8]) -> Option<String> {
 pub fn extract_x25519_from_key_share(
     payload: &[u8],
 ) -> Result<[u8; X25519_KEY_LEN], TlsParseError> {
-    let mut exts = client_hello_extensions(payload)?;
+    let exts_cow = client_hello_extensions(payload)?;
+    let mut exts = exts_cow.as_ref();
     while exts.len() >= 4 {
         let ext_type = u16::from_be_bytes([exts[0], exts[1]]);
         let e_len = u16::from_be_bytes([exts[2], exts[3]]) as usize;
@@ -380,6 +450,57 @@ mod tests {
         assert_eq!(
             parse_record_header(&[22, 3, 3, 0x41, 0x00]),
             Err(TlsParseError::RecordTooLarge(0x4100))
+        );
+    }
+
+    #[test]
+    fn multi_record_client_hello_reassembly() {
+        let sid = [0x7Au8; 32];
+        let key = [0x9Bu8; 32];
+        let body = synth_body(
+            &sid,
+            Some(b"Multi.Record.Example"),
+            &[(GROUP_X25519, key.to_vec())],
+        );
+
+        let mut hs = vec![0x01];
+        hs.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
+        hs.extend_from_slice(&body);
+
+        // Split handshake message across 4 TLS records, including right inside
+        // the 4-byte handshake header (2 + 19 + 37 + remainder).
+        let splits = [2usize, 21, 58, hs.len()];
+        let mut wire = Vec::new();
+        let mut prev = 0usize;
+        for end in splits {
+            let chunk = &hs[prev..end];
+            wire.extend_from_slice(&[TLS_HANDSHAKE_CONTENT_TYPE, 3, 3]);
+            wire.extend_from_slice(&(chunk.len() as u16).to_be_bytes());
+            wire.extend_from_slice(chunk);
+            prev = end;
+        }
+
+        assert_eq!(client_hello_body(&wire).unwrap().as_ref(), body.as_slice());
+        assert_eq!(extract_session_id(&wire).unwrap(), sid.to_vec());
+        assert_eq!(
+            extract_sni(&wire),
+            Some("multi.record.example".to_string())
+        );
+        assert_eq!(extract_x25519_from_key_share(&wire).unwrap(), key);
+
+        // Truncated multi-record (missing the last record) returns HandshakeTruncated.
+        let partial_end = wire.len() - (TLS_RECORD_HEADER_LEN + (hs.len() - 58));
+        assert_eq!(
+            client_hello_body(&wire[..partial_end]),
+            Err(TlsParseError::HandshakeTruncated)
+        );
+
+        // Non-handshake follow-up record returns WrongContentType.
+        let mut bad = wire[..partial_end].to_vec();
+        bad.extend_from_slice(&[23, 3, 3, 0, 2, 0xAA, 0xBB]);
+        assert_eq!(
+            client_hello_body(&bad),
+            Err(TlsParseError::WrongContentType(23))
         );
     }
 }

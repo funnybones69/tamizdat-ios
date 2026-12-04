@@ -9,7 +9,7 @@
 //!   `[32..36] CRC32-IEEE(token || src || dst)`
 //!   `[36..]   raw KCP packet, or "OLKB" batch, or "OLUD" datagram, or "OLUB" datagram batch`
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
@@ -46,7 +46,7 @@ pub const KCP_MTU: usize = 1000;
 pub const DEFAULT_FPS: u32 = 90;
 pub const DEFAULT_BATCH_SIZE: usize = 64;
 pub const DEFAULT_MAX_PAYLOAD_SIZE: usize = 60 * 1024;
-pub const MAX_SAMPLE_BYTES: usize = 4_800;
+pub const MAX_SAMPLE_BYTES: usize = 4_600;
 
 pub const KCP_BATCH_MAGIC: [u8; 4] = *b"OLKB";
 pub const DATAGRAM_MAGIC: [u8; 4] = *b"OLUD";
@@ -429,7 +429,9 @@ impl Vp8Transport {
             iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut ticks_since_ka = 0usize;
             let mut idle_ticks = 0usize;
-            let mut pending_data: Option<Vec<u8>> = None;
+            let mut pending_ctrl: VecDeque<Vec<u8>> = VecDeque::new();
+            let mut pending_dgram: VecDeque<Vec<u8>> = VecDeque::new();
+            let mut pending_data: VecDeque<Vec<u8>> = VecDeque::new();
 
             loop {
                 iv.tick().await;
@@ -449,20 +451,37 @@ impl Vp8Transport {
                     let _ = this.write_sample(hdr.to_vec());
                 }
 
-                // Priority 1: drain all queued control frames.
+                // Priority 1: drain queued control frames (re-queue head on WouldBlock / backpressure).
                 while let Ok(frame) = ctrl_rx.try_recv() {
+                    pending_ctrl.push_back(frame);
+                }
+                while let Some(frame) = pending_ctrl.pop_front() {
                     idle_ticks = 0;
-                    let _ = this.write_sample(frame);
+                    if !this.write_sample(frame.clone()) {
+                        pending_ctrl.push_front(frame);
+                        break;
+                    }
                 }
 
-                // Priority 2: drain queued lossy datagrams.
+                // Priority 2: drain queued lossy datagrams (bounded retry on backpressure).
                 while let Ok(dg) = dgram_rx.try_recv() {
+                    if pending_dgram.len() >= 128 {
+                        pending_dgram.pop_front();
+                    }
+                    pending_dgram.push_back(dg);
+                }
+                while let Some(dg) = pending_dgram.pop_front() {
                     idle_ticks = 0;
-                    let _ = this.write_sample(dg);
+                    if !this.write_sample(dg.clone()) {
+                        pending_dgram.push_front(dg);
+                        break;
+                    }
                 }
 
-                // Priority 3: drain batched bulk KCP data frames.
-                let first = pending_data.take().or_else(|| data_rx.try_recv().ok());
+                // Priority 3: drain batched bulk KCP data frames in strict FIFO order under rate limiter.
+                let first = pending_data
+                    .pop_front()
+                    .or_else(|| data_rx.try_recv().ok());
                 let Some(first) = first else {
                     idle_ticks += 1;
                     if idle_ticks >= keepalive_every {
@@ -478,16 +497,19 @@ impl Vp8Transport {
                 };
 
                 if !this.limiter.ready(first.len()) {
-                    pending_data = Some(first);
+                    pending_data.push_front(first);
                     continue;
                 }
                 idle_ticks = 0;
 
                 let mut extra = Vec::new();
                 while extra.len() + 1 < this.batch_size {
-                    match data_rx.try_recv() {
-                        Ok(f) => extra.push(f),
-                        Err(_) => break,
+                    if let Some(f) = pending_data.pop_front() {
+                        extra.push(f);
+                    } else if let Ok(f) = data_rx.try_recv() {
+                        extra.push(f);
+                    } else {
+                        break;
                     }
                 }
                 let (sample, leftover) = batch_kcp_frames(
@@ -498,14 +520,16 @@ impl Vp8Transport {
                     this.batch_size,
                     MAX_SAMPLE_BYTES,
                 );
-                if let Some(lo) = leftover {
-                    pending_data = Some(lo);
+                // Preserve strict FIFO ordering for any unconsumed frames (leftover first, then extra)
+                // so future ticks batch them under `self.limiter` instead of sending them out of order.
+                for rem in extra.into_iter().rev() {
+                    pending_data.push_front(rem);
                 }
-                // Put any unconsumed extra frames back by writing them on subsequent iterations via queue?
-                // batch_kcp_frames consumes sequentially from `extra`; flush any remaining directly if small.
-                let _ = this.write_sample(sample);
-                for rem in extra {
-                    let _ = this.write_sample(rem);
+                if let Some(lo) = leftover {
+                    pending_data.push_front(lo);
+                }
+                if !this.write_sample(sample.clone()) {
+                    pending_data.push_front(sample);
                 }
             }
         });
@@ -649,9 +673,11 @@ impl Vp8Transport {
             }
             self.peer_epoch.store(base_src, Ordering::Release);
             let local_ep = self.local_epoch.load(Ordering::Relaxed);
+            // Remote peer restarted with a fresh epoch (and sn=0): reset KCP state machines
+            // so incoming packets are accepted immediately instead of stalling on stale rcv_nxt.
             self.data_lane
-                .set_header(build_epoch_header(self.token, local_ep, base_src).to_vec());
-            self.ctrl_lane.set_header(
+                .reset(build_epoch_header(self.token, local_ep, base_src).to_vec());
+            self.ctrl_lane.reset(
                 build_epoch_header(
                     self.token,
                     local_ep | CONTROL_EPOCH_FLAG,
@@ -859,7 +885,10 @@ impl Transport for Vp8Transport {
         self.peer_confirmed.store(false, Ordering::Release);
         let local_ep = self.local_epoch.load(Ordering::Relaxed);
         self.data_lane
-            .set_header(build_epoch_header(self.token, local_ep, 0).to_vec());
+            .reset(build_epoch_header(self.token, local_ep, 0).to_vec());
+        self.ctrl_lane.reset(
+            build_epoch_header(self.token, local_ep | CONTROL_EPOCH_FLAG, 0).to_vec(),
+        );
     }
 
     async fn wait_for_peer(&self, timeout: Duration) -> anyhow::Result<()> {

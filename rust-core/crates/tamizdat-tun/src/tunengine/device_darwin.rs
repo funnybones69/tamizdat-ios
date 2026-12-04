@@ -345,6 +345,44 @@ pub enum FdOwnership {
     Owned,
 }
 
+#[cfg(any(target_os = "ios", target_os = "macos", test))]
+#[derive(Debug, Default)]
+pub(crate) struct EnobufsDropTracker {
+    drops: AtomicU64,
+    last_warn_unix_ms: AtomicU64,
+}
+
+#[cfg(any(target_os = "ios", target_os = "macos", test))]
+impl EnobufsDropTracker {
+    const WARN_INTERVAL_MS: u64 = 5_000;
+
+    pub(crate) fn record_drop(&self, dev_name: &str) -> u64 {
+        let total = self.drops.fetch_add(1, Ordering::Relaxed) + 1;
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let prev_ms = self.last_warn_unix_ms.load(Ordering::Relaxed);
+        if (prev_ms == 0 || now_ms.saturating_sub(prev_ms) >= Self::WARN_INTERVAL_MS)
+            && self
+                .last_warn_unix_ms
+                .compare_exchange(prev_ms, now_ms, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+        {
+            tracing::warn!(
+                "darwin utun {} dropped packet after ENOBUFS retries (total_drops={})",
+                dev_name,
+                total
+            );
+        }
+        total
+    }
+
+    pub(crate) fn count(&self) -> u64 {
+        self.drops.load(Ordering::Relaxed)
+    }
+}
+
 #[cfg(any(target_os = "ios", target_os = "macos"))]
 mod darwin_impl {
     use std::io;
@@ -357,8 +395,8 @@ mod darwin_impl {
     use tokio::sync::watch;
 
     use super::{
-        decode_darwin_utun_header, encode_darwin_utun_header, wait_tun_close, FdOwnership,
-        TunPacketCounters, DARWIN_UTUN_HEADER_LEN,
+        decode_darwin_utun_header, encode_darwin_utun_header, wait_tun_close, EnobufsDropTracker,
+        FdOwnership, TunPacketCounters, DARWIN_UTUN_HEADER_LEN,
     };
     use crate::tunengine::options::TunDevice;
 
@@ -393,6 +431,7 @@ mod darwin_impl {
         name: String,
         mtu: usize,
         counters: Arc<TunPacketCounters>,
+        enobufs_drops: EnobufsDropTracker,
         closed: AtomicBool,
         close_tx: watch::Sender<bool>,
     }
@@ -458,6 +497,7 @@ mod darwin_impl {
                 return Err(io::Error::last_os_error());
             }
 
+            #[allow(deprecated)]
             let fd = AsyncFd::new(inner)?;
             let (close_tx, _close_rx) = watch::channel(false);
             Ok(Self {
@@ -465,6 +505,7 @@ mod darwin_impl {
                 name: name.into(),
                 mtu,
                 counters: Arc::new(TunPacketCounters::default()),
+                enobufs_drops: EnobufsDropTracker::default(),
                 closed: AtomicBool::new(false),
                 close_tx,
             })
@@ -479,6 +520,11 @@ mod darwin_impl {
         /// Shared lock-free packet/byte counters for telemetry reporting.
         pub fn counters(&self) -> Arc<TunPacketCounters> {
             Arc::clone(&self.counters)
+        }
+
+        /// Cumulative count of outbound packets dropped after exhausting `ENOBUFS` retries.
+        pub fn enobufs_drops(&self) -> u64 {
+            self.enobufs_drops.count()
         }
     }
 
@@ -605,6 +651,7 @@ mod darwin_impl {
                         // Darwin utun returns ENOBUFS under burst backpressure;
                         // yield briefly and retry instead of dropping the packet queue.
                         if enobufs_retries >= 8 {
+                            self.enobufs_drops.record_drop(&self.name);
                             return Ok(0);
                         }
                         enobufs_retries += 1;
@@ -649,6 +696,7 @@ mod darwin_impl {
                         }
                         Ok(Err(e)) if e.raw_os_error() == Some(libc::ENOBUFS) => {
                             if enobufs_retries >= 8 {
+                                self.enobufs_drops.record_drop(&self.name);
                                 idx += 1;
                                 enobufs_retries = 0;
                                 continue;
@@ -747,5 +795,14 @@ mod tests {
         dev.close();
         assert!(dev.try_inject(&sample_v4).is_err());
         assert!(dev.read_packet(&mut buf).await.is_err());
+    }
+
+    #[test]
+    fn enobufs_drop_tracker_counts_drops() {
+        let tracker = EnobufsDropTracker::default();
+        assert_eq!(tracker.count(), 0);
+        assert_eq!(tracker.record_drop("utun9"), 1);
+        assert_eq!(tracker.record_drop("utun9"), 2);
+        assert_eq!(tracker.count(), 2);
     }
 }

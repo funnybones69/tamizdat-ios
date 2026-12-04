@@ -30,7 +30,7 @@ const PING_INTERVAL_FG: Duration = Duration::from_secs(3);
 const PING_INTERVAL_BG: Duration = Duration::from_secs(30);
 const FOREGROUND_STALE_AFTER: Duration = Duration::from_secs(5);
 
-const PING_TIMEOUT_H2: Duration = Duration::from_secs(3);
+const PING_TIMEOUT_H2: Duration = Duration::from_secs(5);
 const PING_TIMEOUT_H2_FIRST: Duration = Duration::from_secs(5);
 const PING_TIMEOUT_VKS: Duration = Duration::from_secs(20);
 const PING_TIMEOUT_VKS_FIRST: Duration = Duration::from_secs(30);
@@ -38,6 +38,7 @@ const PING_TIMEOUT_VKS_FIRST: Duration = Duration::from_secs(30);
 const PING_FAILED_THRESHOLD: i32 = 2;
 const REWIRE_THROTTLE: Duration = Duration::from_secs(15);
 const VKS_WARMUP_GRACE: Duration = Duration::from_secs(25);
+const ACTIVE_TRAFFIC_SKIP_REWIRE_BYTES: i64 = 1024;
 
 /// Lock-free JSON snapshot matching `SocksstubPingProbeSnapshot` / Swift `status` RPC.
 #[derive(Debug, Clone, Serialize)]
@@ -62,6 +63,7 @@ pub struct PingProber {
     last_probed_at_nanos: AtomicI64,
     last_fg_poll_nanos: AtomicI64,
     last_rewire_req_nanos: AtomicI64,
+    last_tunnel_bytes: AtomicI64,
     url: Mutex<String>,
     stop_tx: Mutex<Option<watch::Sender<bool>>>,
 }
@@ -81,6 +83,7 @@ impl PingProber {
             last_probed_at_nanos: AtomicI64::new(0),
             last_fg_poll_nanos: AtomicI64::new(0),
             last_rewire_req_nanos: AtomicI64::new(0),
+            last_tunnel_bytes: AtomicI64::new(current_tunnel_bytes()),
             url: Mutex::new(DEFAULT_PING_PROBE_URL.to_string()),
             stop_tx: Mutex::new(None),
         }
@@ -129,6 +132,8 @@ impl PingProber {
     pub fn reset_for_session(&self) {
         self.consecutive_fails.store(0, Ordering::Relaxed);
         self.ok.store(false, Ordering::Relaxed);
+        self.last_tunnel_bytes
+            .store(current_tunnel_bytes(), Ordering::Relaxed);
     }
 
     pub fn stop(&self) {
@@ -204,20 +209,50 @@ impl PingProber {
                 self.last_ms.store(elapsed_ms, Ordering::Relaxed);
                 self.ok.store(true, Ordering::Relaxed);
                 self.consecutive_fails.store(0, Ordering::Relaxed);
+                self.last_tunnel_bytes
+                    .store(current_tunnel_bytes(), Ordering::Relaxed);
             }
-            Ok(Err(_)) | Err(_) => {
-                // Suppress early misses during VKS room join warmup.
-                if mode == UpstreamMode::Vks && upstream.within_vks_warmup(VKS_WARMUP_GRACE) {
-                    return self.snapshot();
-                }
-                self.ok.store(false, Ordering::Relaxed);
-                let fails = self.consecutive_fails.fetch_add(1, Ordering::Relaxed) + 1;
-                if fails >= PING_FAILED_THRESHOLD && mode == UpstreamMode::Main {
-                    self.maybe_request_rewire(on_rewire);
-                }
+            Ok(Err(err)) => {
+                let reason = err.to_string();
+                self.handle_probe_failure(mode, upstream, &target_url, &reason, on_rewire);
+            }
+            Err(_) => {
+                let reason = format!("timeout after {}ms", timeout.as_millis());
+                self.handle_probe_failure(mode, upstream, &target_url, &reason, on_rewire);
             }
         }
         self.snapshot()
+    }
+
+    fn handle_probe_failure(
+        &self,
+        mode: UpstreamMode,
+        upstream: &SwitchableUpstream,
+        target_url: &str,
+        reason: &str,
+        on_rewire: Option<&RewireCallback>,
+    ) {
+        // Suppress early misses during VKS room join warmup.
+        if mode == UpstreamMode::Vks && upstream.within_vks_warmup(VKS_WARMUP_GRACE) {
+            return;
+        }
+        self.ok.store(false, Ordering::Relaxed);
+        let fails = self.consecutive_fails.fetch_add(1, Ordering::Relaxed) + 1;
+        append_log(&format!(
+            "warn: ping probe {target_url} failed ({reason}) [fails={fails}]"
+        ));
+        let cur_bytes = current_tunnel_bytes();
+        let prev_bytes = self.last_tunnel_bytes.swap(cur_bytes, Ordering::Relaxed);
+        let moved_bytes = cur_bytes.saturating_sub(prev_bytes);
+        if fails >= PING_FAILED_THRESHOLD && mode == UpstreamMode::Main {
+            if moved_bytes >= ACTIVE_TRAFFIC_SKIP_REWIRE_BYTES {
+                append_log(
+                    "info: ping probe missed while tunnel traffic is active — skipping auto-rewire",
+                );
+            } else {
+                self.maybe_request_rewire(on_rewire);
+            }
+        }
     }
 
     fn current_cadence(&self) -> Duration {
@@ -334,6 +369,13 @@ async fn wait_stop(rx: &mut watch::Receiver<bool>) {
     }
 }
 
+fn current_tunnel_bytes() -> i64 {
+    let t = tamizdat_core::telemetry::global_telemetry();
+    t.bytes_client_to_target
+        .load(Ordering::Relaxed)
+        .saturating_add(t.bytes_target_to_client.load(Ordering::Relaxed))
+}
+
 fn now_unix_nanos() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -365,5 +407,56 @@ mod tests {
 
         prober.set_url("");
         assert_eq!(prober.current_url(), DEFAULT_PING_PROBE_URL);
+    }
+
+    #[tokio::test]
+    async fn ping_prober_skips_auto_rewire_when_tunnel_traffic_active() {
+        use std::sync::atomic::AtomicUsize;
+
+        let upstream = SwitchableUpstream::new(None);
+        let prober = PingProber::new();
+        // No H2 client armed => `dial_tcp_direct` fails immediately with NotConnected.
+        let rewire_hits = Arc::new(AtomicUsize::new(0));
+        let hits_cb = Arc::clone(&rewire_hits);
+        let cb: RewireCallback = Arc::new(move || {
+            hits_cb.fetch_add(1, Ordering::SeqCst);
+        });
+
+        // Probe #1 fails (below threshold = 2).
+        prober.probe_once(&upstream, false, Some(&cb)).await;
+        assert_eq!(rewire_hits.load(Ordering::SeqCst), 0);
+
+        // Simulate active tunnel traffic (> 1024 bytes) before Probe #2 fails.
+        tamizdat_core::telemetry::global_telemetry()
+            .bytes_target_to_client
+            .fetch_add(4096, Ordering::Relaxed);
+
+        let snap = prober.probe_once(&upstream, false, Some(&cb)).await;
+        assert!(snap.failed, "2 consecutive misses should mark ping failed");
+        assert_eq!(
+            rewire_hits.load(Ordering::SeqCst),
+            0,
+            "auto-rewire must be skipped while tunnel bytes are actively flowing"
+        );
+        let logs = crate::logging::snapshot_logs();
+        assert!(
+            logs.iter().any(|l| l.contains(
+                "info: ping probe missed while tunnel traffic is active — skipping auto-rewire"
+            )),
+            "expected skip-rewire log entry, got: {logs:?}"
+        );
+        assert!(
+            logs.iter()
+                .any(|l| l.contains("warn: ping probe") && l.contains("H2 client not configured")),
+            "expected explicit failure reason in ping warn log"
+        );
+
+        // Now with zero new tunnel bytes, the next consecutive miss MUST fire auto-rewire.
+        prober.probe_once(&upstream, false, Some(&cb)).await;
+        assert_eq!(
+            rewire_hits.load(Ordering::SeqCst),
+            1,
+            "auto-rewire should fire when tunnel traffic is stalled"
+        );
     }
 }

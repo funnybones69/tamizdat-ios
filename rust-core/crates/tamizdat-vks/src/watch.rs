@@ -325,9 +325,8 @@ impl WatchServer {
                             );
                             return Ok(cfg);
                         }
-                    } else {
-                        return Err(RoomCreateError::LoginRequired(e));
                     }
+                    return Err(RoomCreateError::LoginRequired(e));
                 }
                 Err(RoomCreateError::NoDynamicRoom) => {
                     // Fall through to armed static pool.

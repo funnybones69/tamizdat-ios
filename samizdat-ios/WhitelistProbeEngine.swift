@@ -1,5 +1,6 @@
 import Foundation
 import Network
+import Security
 
 struct WhitelistProbePathSelection {
     let interfaceIndex: UInt32?
@@ -36,19 +37,53 @@ enum WhitelistProbeEngine {
     /// identifier reuse races between the blocked and allowed controls.
     static let pingTimeout: TimeInterval = 3
 
-    /// Fallback TCP+TLS:443 probe targets used only when ICMP fails to reach
-    /// the domestic control (strict mobile whitelists that block ICMP to
-    /// 77.88.8.8 while still permitting TCP/TLS:443 to Yandex).
-    /// Foreign uses Cloudflare's IPv4 literal `1.1.1.1:443` (valid IP SAN cert,
-    /// zero DNS dependency, distinct from tunnel DNS `1.0.0.1` / `8.8.4.4`).
-    static let tlsFallbackForeignHost = "1.1.1.1"
-    static let tlsFallbackDomesticHosts = ["telemost.yandex.ru", "ya.ru"]
+    struct TLSTarget {
+        let ip: String
+        let sni: String
+    }
+
+    /// Fallback TCP+TLS:443 probe targets used only when ICMP is inconclusive
+    /// (e.g. strict mobile whitelists that drop ICMP to 77.88.8.8 while still
+    /// permitting TCP/TLS:443 to Yandex).
+    ///
+    /// All endpoints connect by IPv4 literal with explicit TLS SNI via
+    /// `sec_protocol_options_set_tls_server_name` — zero DNS dependency, so
+    /// probes never deadlock against a stalled `utun` DNS path.
+    ///
+    /// Foreign uses Google DNS `8.8.8.8:443` (SNI `dns.google`, cert SAN covers
+    /// both `dns.google` and `8.8.8.8`): already excluded for ICMP and distinct
+    /// from tunnel DNS (`1.0.0.1`, `8.8.4.4`), avoiding any iOS DDR DoH leak
+    /// on `1.1.1.1`.
+    static let tlsFallbackForeignTarget = TLSTarget(ip: "8.8.8.8", sni: "dns.google")
+
+    /// Domestic allowlisted TLS:443 targets:
+    ///   1. `77.88.8.8:443` (`common.dot.dns.yandex.net`) — already excluded
+    ///      as domestic ICMP / wake DNS.
+    ///   2. `77.88.8.1:443` (`common.dot.dns.yandex.net`) — secondary Yandex
+    ///      DNS anycast IP (safe to exclude without bypassing web traffic).
+    ///   3. `77.88.55.242:443` (`ya.ru`) — Yandex web IP reached via
+    ///      `requiredInterface` only (NOT added to `excludedRoutes` so user
+    ///      `ya.ru` traffic stays inside the VPN tunnel).
+    static let tlsFallbackDomesticTargets: [TLSTarget] = [
+        TLSTarget(ip: "77.88.8.8", sni: "common.dot.dns.yandex.net"),
+        TLSTarget(ip: "77.88.8.1", sni: "common.dot.dns.yandex.net"),
+        TLSTarget(ip: "77.88.55.242", sni: "ya.ru"),
+    ]
+
+    /// IPv4 literals safe to pin in `NEIPv4Settings.excludedRoutes` so TLS:443
+    /// fallback probes bypass `utun` without leaking user web or DDR DoH traffic.
+    static let tlsFallbackExcludedIPs: [String] = [
+        "8.8.8.8",
+        "77.88.8.8",
+        "77.88.8.1",
+    ]
     static let tlsFallbackTimeout: TimeInterval = 3
 
-    /// Select an explicit physical interface only when NWPath says that type
-    /// is active and there is exactly one distinct non-utun candidate. Some
-    /// iOS versions expose the same en0/index more than once; dedupe by index
-    /// before deciding that the path is ambiguous.
+    /// Select the primary active physical interface whenever NWPath is
+    /// satisfied and exposes at least one non-utun candidate. When multiple
+    /// physical interfaces are up (e.g. Wi-Fi + Cellular), prefer the active
+    /// primary type (Wi-Fi → wired → cellular → first available) so
+    /// physical-interface-bound probes still run instead of bailing out.
     static func pathSelection(_ path: NWPath?) -> WhitelistProbePathSelection {
         guard let path else {
             return WhitelistProbePathSelection(
@@ -87,9 +122,23 @@ enum WhitelistProbeEngine {
             .map { "\($0.name)#\($0.index)" }
             .sorted()
             .joined(separator: ",")
-        let selectedInterface: NWInterface? = (path.status == .satisfied && candidates.count == 1)
-            ? candidates[0]
-            : nil
+        let selectedInterface: NWInterface?
+        if path.status == .satisfied, !candidates.isEmpty {
+            if path.usesInterfaceType(.wifi),
+               let wifi = candidates.first(where: { $0.type == .wifi }) {
+                selectedInterface = wifi
+            } else if path.usesInterfaceType(.wiredEthernet),
+                      let wired = candidates.first(where: { $0.type == .wiredEthernet }) {
+                selectedInterface = wired
+            } else if path.usesInterfaceType(.cellular),
+                      let cell = candidates.first(where: { $0.type == .cellular }) {
+                selectedInterface = cell
+            } else {
+                selectedInterface = candidates.first
+            }
+        } else {
+            selectedInterface = nil
+        }
         let bindIndex: UInt32? = selectedInterface.map { UInt32($0.index) }
         let bindText = bindIndex.map(String.init) ?? "default"
         let summary = [
@@ -113,8 +162,7 @@ enum WhitelistProbeEngine {
     /// Runs serial ICMP echo probes first. If ICMP is inconclusive (e.g. a
     /// strict mobile whitelist drops ICMP to 77.88.8.8 while permitting
     /// TCP/TLS:443 to Yandex), falls back to a physical-interface-bound
-    /// TCP+TLS:443 probe (`telemost.yandex.ru:443` / `ya.ru:443` vs
-    /// `google.com:443`).
+    /// IP-literal TCP+TLS:443 probe with explicit SNI (zero DNS dependency).
     ///
     /// Inside the PacketTunnel extension, `allowDefaultRouteFallback` MUST be
     /// `false` so TCP/TLS fallback only executes when a concrete physical
@@ -205,9 +253,12 @@ enum WhitelistProbeEngine {
         domesticPass: Int,
         foreignPass: Int
     ) -> WhitelistProbeCycleResult.Classification {
-        if domesticPass > 0 && foreignPass > 0 {
+        if foreignPass > 0 {
+            // If the foreign control replied directly outside the tunnel,
+            // the network is NOT in default-deny whitelist mode even if the
+            // domestic canary dropped ICMP/TLS.
             return .normal
-        } else if domesticPass > 0 && foreignPass == 0 {
+        } else if domesticPass > 0 {
             return .allowlist
         } else {
             return .error
@@ -217,29 +268,33 @@ enum WhitelistProbeEngine {
     private static func runTCPTLSFallback(interface: NWInterface?) -> WhitelistProbeCycleResult? {
         var targets: [WhitelistProbeCycleResult.Target] = []
 
-        // Probe domestic Yandex TLS:443 first; stop as soon as one passes.
+        // Probe domestic Yandex TLS:443 IPv4 literals first; stop as soon as one passes.
         var domesticPass = 0
-        for host in tlsFallbackDomesticHosts {
-            let t = probeTLS443(group: "allowed", host: host, interface: interface)
+        for target in tlsFallbackDomesticTargets {
+            let t = probeTLS443(group: "allowed", target: target, interface: interface)
             targets.append(t)
             if t.pass {
                 domesticPass += 1
                 break
             }
         }
-        guard domesticPass > 0 else {
-            // Domestic TLS:443 also unreachable — device is likely offline;
-            // keep the inconclusive `.error` classification.
-            return nil
-        }
 
+        // Probe foreign control (8.8.8.8:443 / SNI dns.google) even if domestic
+        // failed: if foreign passes directly, the network is free internet.
         let foreignTarget = probeTLS443(
             group: "blocked",
-            host: tlsFallbackForeignHost,
+            target: tlsFallbackForeignTarget,
             interface: interface
         )
         targets.append(foreignTarget)
         let foreignPass = foreignTarget.pass ? 1 : 0
+
+        guard domesticPass > 0 || foreignPass > 0 else {
+            // Neither domestic nor foreign TLS:443 is reachable — device is
+            // likely offline; keep the inconclusive `.error` classification.
+            return nil
+        }
+
         let domesticTotal = targets.filter { $0.group == "allowed" }.count
         let classification = classify(domesticPass: domesticPass, foreignPass: foreignPass)
 
@@ -255,16 +310,43 @@ enum WhitelistProbeEngine {
         )
     }
 
+    private static func isTerminalWaitingError(_ error: NWError) -> Bool {
+        switch error {
+        case .posix(let code):
+            switch code {
+            case .ENETUNREACH, .EHOSTUNREACH, .ECONNREFUSED, .ENETDOWN,
+                 .EHOSTDOWN, .ECONNRESET, .EADDRNOTAVAIL, .EPERM, .EACCES:
+                return true
+            default:
+                return false
+            }
+        case .tls:
+            return true
+        default:
+            return false
+        }
+    }
+
     private static func probeTLS443(
         group: String,
-        host: String,
+        target: TLSTarget,
         interface: NWInterface?
     ) -> WhitelistProbeCycleResult.Target {
-        let params = NWParameters.tls
+        let tlsOptions = NWProtocolTLS.Options()
+        sec_protocol_options_set_tls_server_name(
+            tlsOptions.securityProtocolOptions,
+            target.sni
+        )
+        let params = NWParameters(tls: tlsOptions)
         if let interface {
             params.requiredInterface = interface
         }
-        let endpointHost = NWEndpoint.Host(host)
+        let endpointHost: NWEndpoint.Host
+        if let ipv4 = IPv4Address(target.ip) {
+            endpointHost = .ipv4(ipv4)
+        } else {
+            endpointHost = NWEndpoint.Host(target.ip)
+        }
         let connection = NWConnection(host: endpointHost, port: .https, using: params)
         let queue = DispatchQueue(label: "com.anarki.samizdat-test.tlsprobe", qos: .utility)
         let semaphore = DispatchSemaphore(value: 0)
@@ -295,6 +377,10 @@ enum WhitelistProbeEngine {
                 settle(true)
             case .failed, .cancelled:
                 settle(false)
+            case .waiting(let err):
+                if isTerminalWaitingError(err) {
+                    settle(false)
+                }
             default:
                 break
             }
@@ -308,7 +394,7 @@ enum WhitelistProbeEngine {
         lock.lock()
         let result = WhitelistProbeCycleResult.Target(
             group: group,
-            host: "\(host):443",
+            host: "\(target.ip):443(\(target.sni))",
             pass: success,
             durationMs: Int64((elapsed * 1_000).rounded())
         )

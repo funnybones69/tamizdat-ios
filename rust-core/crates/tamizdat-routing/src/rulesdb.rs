@@ -17,7 +17,9 @@ use thiserror::Error;
 use crate::geo_dat::GeoDB;
 use crate::node::config::Rule;
 use crate::node::dispatcher::{DispatchError, Dispatcher, NodeOutbound};
-use crate::node::rules::{compile_rules_with_geodb, Request, NETWORK_TCP};
+use crate::node::rules::{
+    collect_needed_geo_categories, compile_rules_with_geodb, Request, NETWORK_TCP,
+};
 
 /// Errors returned while loading or compiling `routing_rules` from SQLite.
 #[derive(Debug, Error)]
@@ -203,6 +205,22 @@ fn load_flat(conn: &Connection) -> Result<Vec<LoadedRule>, RulesDbError> {
     Ok(out)
 }
 
+/// Scan `rules` and collect the exact base `geoip` and `geosite` category names
+/// required to compile them (stripping any `@attr` filters).
+pub fn collect_needed_geo_tags(rules: &[LoadedRule]) -> (HashSet<String>, HashSet<String>) {
+    let nrules: Vec<Rule> = rules
+        .iter()
+        .map(|r| Rule {
+            geoip: r.r#match.geoip.clone(),
+            geosite: r.r#match.geosite.clone(),
+            ip: r.r#match.ip.clone(),
+            domain: r.r#match.domain.clone(),
+            ..Rule::default()
+        })
+        .collect();
+    collect_needed_geo_categories(&nrules)
+}
+
 /// Compile loaded rules using only curated in-tree geo fallback.
 pub fn build(
     rules: &[LoadedRule],
@@ -334,6 +352,35 @@ impl Snapshot {
         self.resolve_request(&req)
     }
 
+    /// Synthesize a [`Request`] and evaluate ONLY explicit routing rules,
+    /// returning `(tag, matched)`. When no rule matched, returns `("", false)`.
+    pub fn resolve_matched_target(
+        &self,
+        network: &str,
+        host: &str,
+        port: u16,
+        inbound_tag: &str,
+        user: &str,
+    ) -> (String, bool) {
+        if self.dispatcher.is_none() {
+            return (String::new(), false);
+        }
+        let req = Request {
+            network: network.to_string(),
+            target_host: host.to_string(),
+            target_port: port,
+            source_ip: None,
+            inbound_tag: inbound_tag.to_string(),
+            user: user.to_string(),
+        };
+        let tag = self.resolve_matched_request(&req);
+        if tag.is_empty() {
+            (String::new(), false)
+        } else {
+            (tag, true)
+        }
+    }
+
     /// Historical TCP-only helper matching Go `rulesdb.ResolveTCP`.
     pub fn resolve_tcp(&self, host: &str, port: u16, inbound_tag: &str, user: &str) -> String {
         self.resolve_target(NETWORK_TCP, host, port, inbound_tag, user)
@@ -389,6 +436,22 @@ impl Store {
         match self.load() {
             Some(snap) => snap.resolve_matched_request(req),
             None => String::new(),
+        }
+    }
+
+    /// Apply only explicit rules to a synthesized target request, returning
+    /// `(tag, matched)` where `matched == false` means no rule matched.
+    pub fn resolve_matched_target(
+        &self,
+        network: &str,
+        host: &str,
+        port: u16,
+        inbound_tag: &str,
+        user: &str,
+    ) -> (String, bool) {
+        match self.load() {
+            Some(snap) => snap.resolve_matched_target(network, host, port, inbound_tag, user),
+            None => (String::new(), false),
         }
     }
 

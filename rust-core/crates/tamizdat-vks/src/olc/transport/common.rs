@@ -306,25 +306,96 @@ impl TrafficShaper {
         base
     }
 
-    pub fn check_and_pace(&self, len: usize) -> io::Result<()> {
+    /// Validates payload length and reserves the next pacing slot without holding the mutex
+    /// across any sleep, returning the required delay before sending.
+    pub fn pace_delay(&self, len: usize) -> io::Result<Duration> {
         if self.max_payload > 0 && len > self.max_payload {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("traffic payload too large: {len} > {}", self.max_payload),
             ));
         }
-        if !self.min_delay.is_zero() {
-            let mut last = self.last_send.lock();
-            if let Some(t) = *last {
-                let elapsed = t.elapsed();
-                if elapsed < self.min_delay {
-                    std::thread::sleep(self.min_delay - elapsed);
+        if self.min_delay.is_zero() {
+            return Ok(Duration::ZERO);
+        }
+        let mut last = self.last_send.lock();
+        let now = Instant::now();
+        let delay = match *last {
+            Some(prev) => {
+                let target = prev + self.min_delay;
+                target.saturating_duration_since(now)
+            }
+            None => Duration::ZERO,
+        };
+        *last = Some(now + delay);
+        Ok(delay)
+    }
+
+    pub fn check_and_pace(&self, len: usize) -> io::Result<()> {
+        let delay = self.pace_delay(len)?;
+        if !delay.is_zero() {
+            match tokio::runtime::Handle::try_current() {
+                Err(_) => std::thread::sleep(delay),
+                Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                    tokio::task::block_in_place(|| std::thread::sleep(delay));
+                }
+                Ok(_) => {
+                    // Never block a single-threaded Tokio reactor worker; callers in async
+                    // contexts should prefer `check_and_pace_async`.
+                    tracing::debug!(
+                        "traffic shaper: skipping blocking sleep ({delay:?}) on current_thread runtime"
+                    );
                 }
             }
-            *last = Some(Instant::now());
         }
         Ok(())
     }
+
+    pub async fn check_and_pace_async(&self, len: usize) -> io::Result<()> {
+        let delay = self.pace_delay(len)?;
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CRC32C (Castagnoli, poly 0x82F63B78) for Go vp8channel wire parity
+// ---------------------------------------------------------------------------
+
+pub const WIRE_CRC_LEN: usize = 4;
+
+const fn build_crc32c_table() -> [u32; 256] {
+    const POLY: u32 = 0x82F6_3B78;
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut j = 0;
+        while j < 8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ POLY;
+            } else {
+                crc >>= 1;
+            }
+            j += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+}
+
+const CRC32C_TABLE: [u32; 256] = build_crc32c_table();
+
+/// Computes Castagnoli CRC32C (RFC 3720 / Go `crc32.Castagnoli`, polynomial `0x82F63B78`).
+pub fn crc32c(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc = CRC32C_TABLE[((crc ^ u32::from(b)) & 0xFF) as usize] ^ (crc >> 8);
+    }
+    !crc
 }
 
 // ---------------------------------------------------------------------------
@@ -339,7 +410,8 @@ pub const KCP_SND_WND: u16 = 4096;
 pub const KCP_PACED_SND_WND: u16 = 512;
 
 /// Output sink passed into `kcp::Kcp::new_stream` that stamps the carrier's current epoch header
-/// onto every emitted KCP packet and pushes it onto the outbound frame channel.
+/// and a trailing 4-byte big-endian CRC32C(kcp_pkt) onto every emitted KCP packet (matching Go
+/// `vp8channel/kcpconn.go`).
 struct KcpHeaderOutput {
     header: Arc<Mutex<Vec<u8>>>,
     out_tx: mpsc::Sender<Vec<u8>>,
@@ -348,9 +420,11 @@ struct KcpHeaderOutput {
 impl io::Write for KcpHeaderOutput {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let hdr = self.header.lock().clone();
-        let mut frame = Vec::with_capacity(hdr.len() + buf.len());
+        let crc = crc32c(buf);
+        let mut frame = Vec::with_capacity(hdr.len() + buf.len() + WIRE_CRC_LEN);
         frame.extend_from_slice(&hdr);
         frame.extend_from_slice(buf);
+        frame.extend_from_slice(&crc.to_be_bytes());
         let _ = self.out_tx.try_send(frame);
         Ok(buf.len())
     }
@@ -378,6 +452,9 @@ pub type KcpDataCallback = Arc<dyn Fn(&[u8]) + Send + Sync>;
 /// `vp8channel/kcp.go` and `seichannel/kcp.go` (`conv=0xC0FFEE01`, `nodelay(1,5,2,1)`).
 pub struct KcpLane {
     header: Arc<Mutex<Vec<u8>>>,
+    out_tx: mpsc::Sender<Vec<u8>>,
+    mtu: usize,
+    snd_wnd: u16,
     inner: Arc<Mutex<KcpInner>>,
     on_data: KcpDataCallback,
     closed: Arc<AtomicBool>,
@@ -385,6 +462,20 @@ pub struct KcpLane {
 }
 
 impl KcpLane {
+    fn make_kcp(
+        header: Arc<Mutex<Vec<u8>>>,
+        out_tx: mpsc::Sender<Vec<u8>>,
+        mtu: usize,
+        snd_wnd: u16,
+    ) -> Kcp<KcpHeaderOutput> {
+        let output = KcpHeaderOutput { header, out_tx };
+        let mut k = Kcp::new_stream(KCP_CONV_ID, output);
+        k.set_nodelay(true, 5, 2, true);
+        k.set_wndsize(snd_wnd.max(64), KCP_RCV_WND);
+        let _ = k.set_mtu(mtu.clamp(256, 1450));
+        k
+    }
+
     pub fn start(
         out_tx: mpsc::Sender<Vec<u8>>,
         on_data: KcpDataCallback,
@@ -393,14 +484,7 @@ impl KcpLane {
         snd_wnd: u16,
     ) -> Self {
         let header = Arc::new(Mutex::new(initial_header));
-        let output = KcpHeaderOutput {
-            header: Arc::clone(&header),
-            out_tx,
-        };
-        let mut k = Kcp::new_stream(KCP_CONV_ID, output);
-        k.set_nodelay(true, 5, 2, true);
-        k.set_wndsize(snd_wnd.max(64), KCP_RCV_WND);
-        let _ = k.set_mtu(mtu.clamp(256, 1450));
+        let k = Self::make_kcp(Arc::clone(&header), out_tx.clone(), mtu, snd_wnd);
 
         let inner = Arc::new(Mutex::new(KcpInner {
             kcp: k,
@@ -431,6 +515,9 @@ impl KcpLane {
 
         Self {
             header,
+            out_tx,
+            mtu,
+            snd_wnd,
             inner,
             on_data,
             closed,
@@ -440,6 +527,23 @@ impl KcpLane {
 
     pub fn set_header(&self, hdr: Vec<u8>) {
         *self.header.lock() = hdr;
+    }
+
+    /// Resets the KCP state machine (sequence numbers, windows, and partial reassembly buffer)
+    /// and updates the outgoing epoch header so a restarted peer beginning at `sn=0` is accepted
+    /// immediately without stalling on stale KCP state.
+    pub fn reset(&self, hdr: Vec<u8>) {
+        *self.header.lock() = hdr;
+        let fresh = Self::make_kcp(
+            Arc::clone(&self.header),
+            self.out_tx.clone(),
+            self.mtu,
+            self.snd_wnd,
+        );
+        let mut guard = self.inner.lock();
+        guard.kcp = fresh;
+        guard.origin = Instant::now();
+        guard.rx_stream.clear();
     }
 
     pub fn send(&self, msg: &[u8]) -> io::Result<()> {
@@ -467,15 +571,37 @@ impl KcpLane {
         Ok(())
     }
 
-    /// Feeds one raw KCP wire packet received from the carrier and dispatches
-    /// every complete length-prefixed application message to `on_data`.
+    /// Feeds one raw KCP wire packet (`[kcp_pkt][crc32c_be]`) received from the carrier,
+    /// verifies & strips the 4-byte Castagnoli CRC32C trailer, and dispatches every complete
+    /// length-prefixed application message to `on_data`.
     pub fn deliver(&self, raw_kcp: &[u8]) {
         if self.closed.load(Ordering::Acquire) || raw_kcp.is_empty() {
             return;
         }
+        if raw_kcp.len() < WIRE_CRC_LEN {
+            tracing::debug!(
+                "kcp lane: dropping short packet ({} bytes < {WIRE_CRC_LEN})",
+                raw_kcp.len()
+            );
+            return;
+        }
+        let body = &raw_kcp[..raw_kcp.len() - WIRE_CRC_LEN];
+        let want_crc = u32::from_be_bytes(
+            raw_kcp[raw_kcp.len() - WIRE_CRC_LEN..]
+                .try_into()
+                .expect("4"),
+        );
+        let got_crc = crc32c(body);
+        if got_crc != want_crc {
+            tracing::debug!(
+                "kcp lane: dropping corrupt packet (len={} got={got_crc:#010x} want={want_crc:#010x})",
+                body.len()
+            );
+            return;
+        }
         let messages = {
             let mut guard = self.inner.lock();
-            if guard.kcp.input(raw_kcp).is_err() {
+            if guard.kcp.input(body).is_err() {
                 return;
             }
             let ms = guard.now_ms();

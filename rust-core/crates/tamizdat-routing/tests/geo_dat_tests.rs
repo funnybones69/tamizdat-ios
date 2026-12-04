@@ -383,3 +383,188 @@ async fn geodata_updater_etag_validation_and_empty_url_clears_cache() {
 
     srv.abort();
 }
+
+#[test]
+fn selective_geo_category_loading_skips_unneeded_entries() {
+    use std::collections::HashSet;
+    use tamizdat_routing::geo_dat::{
+        load_geoip_categories, load_geosite_categories, GeoDB, GeoDBCache,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let geoip_path = dir.path().join("geoip.dat");
+    let geosite_path = dir.path().join("geosite.dat");
+
+    let mut ip_entries = Vec::new();
+    let mut site_entries = Vec::new();
+    for i in 0..40u8 {
+        ip_entries.push(GeoIP {
+            country_code: format!("CAT{i}"),
+            cidr: vec![format!("198.18.{i}.0/24").parse().unwrap()],
+        });
+        site_entries.push(GeoSite {
+            country_code: format!("SITE{i}"),
+            domain: vec![
+                DomainRule::new(DomainRuleType::RootDomain, format!("cat{i}.example")),
+                DomainRule::new(DomainRuleType::Full, format!("exact{i}.example")),
+            ],
+        });
+    }
+    std::fs::write(&geoip_path, encode_geoip_list(&ip_entries)).unwrap();
+    std::fs::write(&geosite_path, encode_geosite_list(&site_entries)).unwrap();
+
+    let needed_ip: HashSet<String> = ["cat7".to_string()].into_iter().collect();
+    let needed_site: HashSet<String> = ["geosite:site12@cn".to_string()].into_iter().collect();
+
+    let ip_map = load_geoip_categories(&[&geoip_path], &needed_ip).unwrap();
+    assert_eq!(ip_map.len(), 1);
+    assert!(ip_map.contains_key("cat7"));
+    assert!(!ip_map.contains_key("cat0"));
+
+    let site_map = load_geosite_categories(&[&geosite_path], &needed_site).unwrap();
+    assert_eq!(site_map.len(), 1);
+    assert!(site_map.contains_key("site12"));
+    assert!(!site_map.contains_key("site0"));
+
+    let selective_db =
+        GeoDB::load_selective(&[&geoip_path], &[&geosite_path], &needed_ip, &needed_site)
+            .unwrap()
+            .expect("selective db");
+    assert_eq!(selective_db.geoip_names(), vec!["cat7"]);
+    assert_eq!(selective_db.geosite_names(), vec!["site12"]);
+
+    // Selective cache: hits when unchanged, clears when needed sets become empty.
+    let cache = GeoDBCache::new();
+    let c1 = cache
+        .load_cached_selective(
+            std::slice::from_ref(&geoip_path),
+            std::slice::from_ref(&geosite_path),
+            &needed_ip,
+            &needed_site,
+        )
+        .unwrap();
+    let c2 = cache
+        .load_cached_selective(
+            std::slice::from_ref(&geoip_path),
+            std::slice::from_ref(&geosite_path),
+            &needed_ip,
+            &needed_site,
+        )
+        .unwrap();
+    assert!(Arc::ptr_eq(&c1, &c2));
+
+    let empty = HashSet::new();
+    assert!(cache
+        .load_cached_selective(&[geoip_path], &[geosite_path], &empty, &empty)
+        .is_none());
+    assert!(!cache.is_loaded());
+}
+
+#[test]
+fn regex_rules_preserve_character_class_case_and_match_case_insensitively() {
+    use tamizdat_routing::geo_dat::domain_rule_to_matcher;
+    use tamizdat_routing::node::config::Rule;
+    use tamizdat_routing::node::rules::{compile_rules_with_geodb, parse_domain_matcher, Request};
+
+    // \D (non-digit), \S (non-whitespace), \W (non-word), \A (start anchor) must NOT be lowercased.
+    let rule = DomainRule::new(DomainRuleType::Regex, r"\A[a-z]+\D+\.Example\Worg\z");
+    let matcher = domain_rule_to_matcher(&rule).expect("regex with \\D/\\W/\\A must compile");
+    assert!(matcher.matches("foo-bar.example-org"));
+    assert!(matcher.matches("abc_x.example.org"));
+    assert!(!matcher.matches("foo123.example.org"));
+
+    let parsed = parse_domain_matcher(r"regexp:\A\S+-\D+\.test\z").expect("inline regex");
+    assert!(parsed.matches("node-abc.test"));
+    assert!(!parsed.matches("node-999.test"));
+
+    // Verify inside CompiledRule via GeoDB + RegexSet (with one invalid geosite regex skipped gracefully).
+    let mut site_map = std::collections::HashMap::new();
+    site_map.insert(
+        "regexes".to_string(),
+        vec![
+            DomainRule::new(DomainRuleType::Regex, r"\Aapi-\D+\.Service\.Net\z"),
+            DomainRule::new(DomainRuleType::Regex, r"[unclosed-bad-pattern"),
+        ],
+    );
+    let db = GeoDB::from_parts(Default::default(), site_map);
+    let compiled = compile_rules_with_geodb(
+        &[Rule {
+            geosite: vec!["regexes".into()],
+            outbound: "proxy".into(),
+            ..Rule::default()
+        }],
+        Some(&db),
+    )
+    .expect("compiled rule with bad geosite regex skipped");
+
+    let mk_req = |host: &str| Request {
+        network: "tcp".into(),
+        target_host: host.into(),
+        target_port: 443,
+        source_ip: None,
+        inbound_tag: "in".into(),
+        user: String::new(),
+    };
+    assert!(compiled[0].matches(&mk_req("API-alpha.service.net")));
+    assert!(!compiled[0].matches(&mk_req("api-12345.service.net")));
+}
+
+#[test]
+fn compiled_rule_fast_hashset_suffix_and_merged_cidr_intervals() {
+    use tamizdat_routing::node::config::Rule;
+    use tamizdat_routing::node::rules::{compile_rules, Request};
+
+    let domain_rule = Rule {
+        domain: vec![
+            "full:exact.only.test".into(),
+            "domain:example.com".into(),
+            "keyword:tracker".into(),
+        ],
+        outbound: "block".into(),
+        ..Rule::default()
+    };
+    let ip_rule = Rule {
+        ip: vec![
+            // Adjacent + overlapping IPv4 ranges that must merge into 10.0.0.0..=10.0.1.255
+            "10.0.0.0/24".into(),
+            "10.0.0.128/25".into(),
+            "10.0.1.0/24".into(),
+            "192.0.2.42".into(),
+            // Adjacent IPv6 ranges merging into 2001:db8::/32
+            "2001:db8::/33".into(),
+            "2001:db8:8000::/33".into(),
+        ],
+        outbound: "direct".into(),
+        ..Rule::default()
+    };
+    let compiled = compile_rules(&[domain_rule, ip_rule]).unwrap();
+    let mk_req = |host: &str| Request {
+        network: "tcp".into(),
+        target_host: host.into(),
+        target_port: 443,
+        source_ip: None,
+        inbound_tag: "in".into(),
+        user: String::new(),
+    };
+
+    // Exact / suffix / keyword semantics
+    assert!(compiled[0].matches(&mk_req("EXACT.ONLY.TEST.")));
+    assert!(!compiled[0].matches(&mk_req("sub.exact.only.test")));
+    assert!(compiled[0].matches(&mk_req("example.com")));
+    assert!(compiled[0].matches(&mk_req("a.b.c.example.com")));
+    assert!(!compiled[0].matches(&mk_req("notexample.com")));
+    assert!(compiled[0].matches(&mk_req("cdn-tracker-01.other.net")));
+
+    // Merged CIDR interval boundary checks
+    assert!(!compiled[1].matches(&mk_req("9.255.255.255")));
+    assert!(compiled[1].matches(&mk_req("10.0.0.0")));
+    assert!(compiled[1].matches(&mk_req("10.0.0.255")));
+    assert!(compiled[1].matches(&mk_req("10.0.1.0")));
+    assert!(compiled[1].matches(&mk_req("10.0.1.255")));
+    assert!(!compiled[1].matches(&mk_req("10.0.2.0")));
+    assert!(compiled[1].matches(&mk_req("192.0.2.42")));
+    assert!(!compiled[1].matches(&mk_req("192.0.2.43")));
+    assert!(compiled[1].matches(&mk_req("2001:db8::1")));
+    assert!(compiled[1].matches(&mk_req("2001:db8:ffff::1")));
+    assert!(!compiled[1].matches(&mk_req("2001:db9::1")));
+}

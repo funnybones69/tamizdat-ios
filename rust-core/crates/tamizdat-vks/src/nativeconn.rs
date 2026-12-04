@@ -20,7 +20,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll, Waker};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
 use rand::RngCore;
@@ -38,6 +38,7 @@ pub const DC_TAG_LEN: usize = 4;
 pub const DC_CHUNK_SIZE: usize = DC_MAX_MESSAGE - DC_TAG_LEN - 24;
 pub const DC_JOIN_TIMEOUT: Duration = Duration::from_secs(45);
 pub const DISCOVERY_BUDGET: Duration = Duration::from_secs(30);
+pub const SPEC_CACHE_TTL: Duration = Duration::from_secs(60);
 
 pub const TMZD_HELLO: &[u8; 10] = b"TMZD_HELLO";
 pub const TMZD_SERVER: &[u8; 11] = b"TMZD_SERVER";
@@ -314,6 +315,7 @@ struct DcDialEntry {
 struct DcSession {
     tr: parking_lot::RwLock<Option<Arc<dyn Transport>>>,
     dead: AtomicBool,
+    dead_notify: Notify,
     ever_healthy: AtomicBool,
     dials: Mutex<HashMap<[u8; DC_TAG_LEN], DcDialEntry>>,
     watch_stop: Mutex<Option<watch::Sender<bool>>>,
@@ -324,6 +326,7 @@ impl DcSession {
         Arc::new(Self {
             tr: parking_lot::RwLock::new(None),
             dead: AtomicBool::new(false),
+            dead_notify: Notify::new(),
             ever_healthy: AtomicBool::new(false),
             dials: Mutex::new(HashMap::new()),
             watch_stop: Mutex::new(None),
@@ -340,10 +343,12 @@ impl DcSession {
 
     fn mark_dead(&self) {
         self.dead.store(true, Ordering::Release);
+        self.dead_notify.notify_waiters();
     }
 
     fn close(&self) {
         if !self.dead.swap(true, Ordering::AcqRel) {
+            self.dead_notify.notify_waiters();
             if let Some(tx) = self.watch_stop.lock().take() {
                 let _ = tx.send(true);
             }
@@ -383,7 +388,7 @@ impl DcSession {
 static DC_EPOCH: AtomicU64 = AtomicU64::new(0);
 static DC_CACHE: OnceLock<Mutex<HashMap<String, Arc<DcSession>>>> = OnceLock::new();
 static DC_JOIN_LOCKS: OnceLock<Mutex<HashMap<String, Arc<AsyncMutex<()>>>>> = OnceLock::new();
-static SPEC_CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+static SPEC_CACHE: OnceLock<Mutex<HashMap<String, (String, Instant)>>> = OnceLock::new();
 static SPEC_WAKE_LOCKS: OnceLock<Mutex<HashMap<String, Arc<AsyncMutex<()>>>>> = OnceLock::new();
 
 fn dc_cache() -> &'static Mutex<HashMap<String, Arc<DcSession>>> {
@@ -392,7 +397,7 @@ fn dc_cache() -> &'static Mutex<HashMap<String, Arc<DcSession>>> {
 fn dc_join_locks() -> &'static Mutex<HashMap<String, Arc<AsyncMutex<()>>>> {
     DC_JOIN_LOCKS.get_or_init(|| Mutex::new(HashMap::new()))
 }
-fn spec_cache() -> &'static Mutex<HashMap<String, String>> {
+fn spec_cache() -> &'static Mutex<HashMap<String, (String, Instant)>> {
     SPEC_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 fn spec_wake_locks() -> &'static Mutex<HashMap<String, Arc<AsyncMutex<()>>>> {
@@ -421,6 +426,22 @@ fn evict_dc_session(key: &str, sess: &Arc<DcSession>) {
             g.remove(key);
         }
     }
+    // Also evict any matching SPEC_CACHE entry so subsequent dials re-query the beacon
+    // instead of repeatedly returning a dead room URL.
+    let mut parts = key.splitn(3, '\0');
+    if let (Some(provider), Some(room_url), Some(short_id)) =
+        (parts.next(), parts.next(), parts.next())
+    {
+        let wk = format!("{provider}\0{short_id}");
+        let mut sc = spec_cache().lock();
+        if let Some((cached_spec, _)) = sc.get(&wk) {
+            if let Some((cp, cr)) = split_provider_room(cached_spec) {
+                if cp == provider && cr == room_url {
+                    sc.remove(&wk);
+                }
+            }
+        }
+    }
     sess.close();
 }
 
@@ -446,7 +467,17 @@ async fn query_wake_spec(cfg: &ClientConfig, key: &str) -> Option<(String, Strin
     };
     let _guard = lock.lock().await;
 
-    let cached = spec_cache().lock().get(key).cloned();
+    let cached = {
+        let mut sc = spec_cache().lock();
+        match sc.get(key) {
+            Some((s, ts)) if ts.elapsed() < SPEC_CACHE_TTL => Some(s.clone()),
+            Some(_) => {
+                sc.remove(key);
+                None
+            }
+            None => None,
+        }
+    };
     let spec = match cached {
         Some(s) => s,
         None => {
@@ -460,7 +491,9 @@ async fn query_wake_spec(cfg: &ClientConfig, key: &str) -> Option<(String, Strin
             {
                 Ok((s, _flags)) => {
                     if !s.trim().is_empty() {
-                        spec_cache().lock().insert(key.to_owned(), s.clone());
+                        spec_cache()
+                            .lock()
+                            .insert(key.to_owned(), (s.clone(), Instant::now()));
                     }
                     s
                 }
@@ -559,9 +592,18 @@ async fn join_dc_session(cfg: &ClientConfig, cache_key: &str) -> anyhow::Result<
         .map_err(|_| anyhow::anyhow!("native: open {tr_name} timeout"))??;
     *sess.tr.write() = Some(Arc::clone(&tr));
 
-    if let Err(e) = tokio::time::timeout(DC_JOIN_TIMEOUT, tr.connect()).await {
-        let _ = tr.close();
-        anyhow::bail!("native: connect timeout: {e}");
+    match tokio::time::timeout(DC_JOIN_TIMEOUT, tr.connect()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(connect_err)) => {
+            let _ = tr.close();
+            sess.close();
+            anyhow::bail!("native: connect failed: {connect_err}");
+        }
+        Err(e) => {
+            let _ = tr.close();
+            sess.close();
+            anyhow::bail!("native: connect timeout: {e}");
+        }
     }
 
     let (stop_tx, mut stop_rx) = watch::channel(false);
@@ -691,10 +733,61 @@ async fn native_dial_room(
     let key = dc_key(cfg);
     let tr_name = cfg.config.transport_name();
     let discovered_peer = loop {
+        if sess.dead.load(Ordering::Acquire) {
+            inner.close();
+            evict_dc_session(&key, &sess);
+            if let Some(wk) = evict_wake_key {
+                drop_wake_spec(wk);
+            }
+            anyhow::bail!(
+                "native dial {}: room {} session closed during discovery",
+                cfg.config.provider,
+                cfg.config.room_url
+            );
+        }
+        let dead_notified = sess.dead_notify.notified();
+        tokio::pin!(dead_notified);
+        dead_notified.as_mut().enable();
+        if sess.dead.load(Ordering::Acquire) {
+            inner.close();
+            evict_dc_session(&key, &sess);
+            if let Some(wk) = evict_wake_key {
+                drop_wake_spec(wk);
+            }
+            anyhow::bail!(
+                "native dial {}: room {} session closed during discovery",
+                cfg.config.provider,
+                cfg.config.room_url
+            );
+        }
         tokio::select! {
             Some(peer) = peer_rx.recv() => break peer,
             _ = resend.tick() => {
                 let _ = send_to(tr.as_ref(), "", &hello);
+            }
+            _ = &mut dead_notified => {
+                inner.close();
+                evict_dc_session(&key, &sess);
+                if let Some(wk) = evict_wake_key {
+                    drop_wake_spec(wk);
+                }
+                anyhow::bail!(
+                    "native dial {}: room {} session marked dead during discovery",
+                    cfg.config.provider,
+                    cfg.config.room_url
+                );
+            }
+            _ = tr.watch_connection() => {
+                inner.close();
+                evict_dc_session(&key, &sess);
+                if let Some(wk) = evict_wake_key {
+                    drop_wake_spec(wk);
+                }
+                anyhow::bail!(
+                    "native dial {}: transport disconnected during discovery in room {}",
+                    cfg.config.provider,
+                    cfg.config.room_url
+                );
             }
             _ = &mut budget => {
                 inner.close();
@@ -920,9 +1013,19 @@ pub struct DcListener {
 impl DcListener {
     pub async fn accept(&self) -> io::Result<DcConn> {
         let mut rx = self.accept_rx.lock().await;
+        let closed = self.inner.close_notify.notified();
+        tokio::pin!(closed);
+        closed.as_mut().enable();
+        if self.inner.closed.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "listener closed",
+            ));
+        }
         tokio::select! {
+            biased;
+            _ = &mut closed => Err(io::Error::new(io::ErrorKind::UnexpectedEof, "listener closed")),
             maybe = rx.recv() => maybe.ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "listener closed")),
-            _ = self.inner.close_notify.notified() => Err(io::Error::new(io::ErrorKind::UnexpectedEof, "listener closed")),
         }
     }
 

@@ -35,6 +35,7 @@ pub(crate) struct GatherCandidatesInternalParams {
     pub(crate) gathering_state: Arc<AtomicU8>,
     pub(crate) chan_candidate_tx: ChanCandidateTx,
     pub(crate) include_loopback: bool,
+    pub(crate) dns_server: Option<String>,
 }
 
 struct GatherCandidatesLocalParams {
@@ -77,6 +78,7 @@ struct GatherCandidatesSrflxParams {
     port_min: u16,
     net: Arc<Net>,
     agent_internal: Arc<AgentInternal>,
+    dns_server: Option<String>,
 }
 
 impl Agent {
@@ -127,6 +129,7 @@ impl Agent {
                         port_min: ephemeral_config.port_min(),
                         net: Arc::clone(&params.net),
                         agent_internal: Arc::clone(&params.agent_internal),
+                        dns_server: params.dns_server.clone(),
                     };
                     let w1 = wg.worker();
                     tokio::spawn(async move {
@@ -158,12 +161,19 @@ impl Agent {
                     let network_types = params.network_types.clone();
                     let net = Arc::clone(&params.net);
                     let agent_internal = Arc::clone(&params.agent_internal);
+                    let dns_server = params.dns_server.clone();
                     let w = wg.worker();
                     tokio::spawn(async move {
                         let _d = w;
 
-                        Self::gather_candidates_relay(urls, network_types, net, agent_internal)
-                            .await;
+                        Self::gather_candidates_relay_with_dns(
+                            urls,
+                            network_types,
+                            net,
+                            agent_internal,
+                            dns_server,
+                        )
+                        .await;
                     });
                 }
                 _ => {}
@@ -614,7 +624,12 @@ impl Agent {
             port_min,
             net,
             agent_internal,
+            dns_server,
         } = params;
+
+        let effective_dns = dns_server
+            .filter(|s| !s.trim().is_empty())
+            .or_else(crate::dns::custom_dns_server);
 
         let wg = WaitGroup::new();
         for network_type in network_types {
@@ -628,22 +643,56 @@ impl Agent {
                 let url = url.clone();
                 let net2 = Arc::clone(&net);
                 let agent_internal2 = Arc::clone(&agent_internal);
+                let dns_opt = effective_dns.clone();
 
                 let w = wg.worker();
                 tokio::spawn(async move {
                     let _d = w;
 
                     let host_port = format!("{}:{}", url.host, url.port);
-                    let server_addr = match net2.resolve_addr(is_ipv4, &host_port).await {
-                        Ok(addr) => addr,
-                        Err(err) => {
-                            log::warn!(
-                                "[{}]: failed to resolve stun host: {}: {}",
-                                agent_internal2.get_name(),
-                                host_port,
-                                err
-                            );
-                            return Ok(());
+                    let server_addr = if let Some(dns) = dns_opt.as_deref() {
+                        match crate::dns::resolve_host_udp_dns(&url.host, dns).await {
+                            Ok(ips) => {
+                                let picked = ips
+                                    .iter()
+                                    .copied()
+                                    .find(|ip| ip.is_ipv4() == is_ipv4)
+                                    .or_else(|| ips.first().copied());
+                                match picked {
+                                    Some(ip) => SocketAddr::new(ip, url.port),
+                                    None => {
+                                        log::warn!(
+                                            "[{}]: custom DNS returned no IPs for stun host {}",
+                                            agent_internal2.get_name(),
+                                            host_port
+                                        );
+                                        return Ok(());
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                log::warn!(
+                                    "[{}]: custom DNS failed to resolve stun host {} via {}: {}",
+                                    agent_internal2.get_name(),
+                                    host_port,
+                                    dns,
+                                    err
+                                );
+                                return Ok(());
+                            }
+                        }
+                    } else {
+                        match net2.resolve_addr(is_ipv4, &host_port).await {
+                            Ok(addr) => addr,
+                            Err(err) => {
+                                log::warn!(
+                                    "[{}]: failed to resolve stun host: {}: {}",
+                                    agent_internal2.get_name(),
+                                    host_port,
+                                    err
+                                );
+                                return Ok(());
+                            }
                         }
                     };
 
@@ -749,6 +798,20 @@ impl Agent {
         net: Arc<Net>,
         agent_internal: Arc<AgentInternal>,
     ) {
+        Self::gather_candidates_relay_with_dns(urls, network_types, net, agent_internal, None)
+            .await;
+    }
+
+    pub(crate) async fn gather_candidates_relay_with_dns(
+        urls: Vec<Url>,
+        network_types: Vec<NetworkType>,
+        net: Arc<Net>,
+        agent_internal: Arc<AgentInternal>,
+        dns_server: Option<String>,
+    ) {
+        let effective_dns = dns_server
+            .filter(|s| !s.trim().is_empty())
+            .or_else(crate::dns::custom_dns_server);
         let allow_udp = network_types.is_empty() || network_types.iter().any(|n| n.is_udp());
         let allow_tcp = network_types.is_empty() || network_types.iter().any(|n| n.is_tcp());
         let wg = WaitGroup::new();
@@ -779,7 +842,7 @@ impl Agent {
                     agent_internal.get_name(),
                     Error::ErrUsernameEmpty
                 );
-                return;
+                continue;
             }
             if url.password.is_empty() {
                 log::error!(
@@ -787,12 +850,13 @@ impl Agent {
                     agent_internal.get_name(),
                     Error::ErrPasswordEmpty
                 );
-                return;
+                continue;
             }
 
             let network = NetworkType::Udp4.to_string();
             let net2 = Arc::clone(&net);
             let agent_internal2 = Arc::clone(&agent_internal);
+            let dns_opt = effective_dns.clone();
 
             let w = wg.worker();
             tokio::spawn(async move {
@@ -800,42 +864,76 @@ impl Agent {
 
                 // Resolve hostnames (e.g. turn.tel.yandex.net:443) to a concrete SocketAddr
                 // because `turn::client::Client` parses `turn_serv_addr` with `SocketAddr::from_str`.
-                let resolved_addr = match tokio::net::lookup_host((url.host.as_str(), url.port)).await
-                {
-                    Ok(addrs) => {
-                        let mut first_any = None;
-                        let mut first_v4 = None;
-                        for a in addrs {
-                            if first_any.is_none() {
-                                first_any = Some(a);
-                            }
-                            if a.is_ipv4() && first_v4.is_none() {
-                                first_v4 = Some(a);
-                                break;
+                let resolved_addr = if let Some(dns) = dns_opt.as_deref() {
+                    match crate::dns::resolve_host_udp_dns(&url.host, dns).await {
+                        Ok(ips) => {
+                            let picked = ips
+                                .iter()
+                                .copied()
+                                .find(|ip| ip.is_ipv4())
+                                .or_else(|| ips.first().copied());
+                            match picked {
+                                Some(ip) => SocketAddr::new(ip, url.port),
+                                None => {
+                                    log::warn!(
+                                        "[{}]: Custom DNS returned no IPs for TURN host {}:{}",
+                                        agent_internal2.get_name(),
+                                        url.host,
+                                        url.port
+                                    );
+                                    return Ok(());
+                                }
                             }
                         }
-                        match first_v4.or(first_any) {
-                            Some(a) => a,
-                            None => {
-                                log::warn!(
-                                    "[{}]: Failed to resolve TURN host {}:{}",
-                                    agent_internal2.get_name(),
-                                    url.host,
-                                    url.port
-                                );
-                                return Ok(());
-                            }
+                        Err(err) => {
+                            log::warn!(
+                                "[{}]: Custom DNS failed to resolve TURN host {}:{} via {}: {}",
+                                agent_internal2.get_name(),
+                                url.host,
+                                url.port,
+                                dns,
+                                err
+                            );
+                            return Ok(());
                         }
                     }
-                    Err(err) => {
-                        log::warn!(
-                            "[{}]: Failed to resolve TURN host {}:{}: {}",
-                            agent_internal2.get_name(),
-                            url.host,
-                            url.port,
-                            err
-                        );
-                        return Ok(());
+                } else {
+                    match tokio::net::lookup_host((url.host.as_str(), url.port)).await {
+                        Ok(addrs) => {
+                            let mut first_any = None;
+                            let mut first_v4 = None;
+                            for a in addrs {
+                                if first_any.is_none() {
+                                    first_any = Some(a);
+                                }
+                                if a.is_ipv4() && first_v4.is_none() {
+                                    first_v4 = Some(a);
+                                    break;
+                                }
+                            }
+                            match first_v4.or(first_any) {
+                                Some(a) => a,
+                                None => {
+                                    log::warn!(
+                                        "[{}]: Failed to resolve TURN host {}:{}",
+                                        agent_internal2.get_name(),
+                                        url.host,
+                                        url.port
+                                    );
+                                    return Ok(());
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            log::warn!(
+                                "[{}]: Failed to resolve TURN host {}:{}: {}",
+                                agent_internal2.get_name(),
+                                url.host,
+                                url.port,
+                                err
+                            );
+                            return Ok(());
+                        }
                     }
                 };
                 let turn_server_addr = resolved_addr.to_string();
@@ -908,6 +1006,7 @@ impl Agent {
                         return Ok(());
                     };
 
+                let loc_conn_guard = Arc::clone(&loc_conn);
                 let cfg = turn::client::ClientConfig {
                     stun_serv_addr: String::new(),
                     turn_serv_addr: turn_server_addr.clone(),
@@ -922,6 +1021,7 @@ impl Agent {
                 let client = match turn::client::Client::new(cfg).await {
                     Ok(client) => Arc::new(client),
                     Err(err) => {
+                        let _ = loc_conn_guard.close().await;
                         log::warn!(
                             "[{}]: Failed to build new turn.Client {} {}\n",
                             agent_internal2.get_name(),
@@ -933,6 +1033,7 @@ impl Agent {
                 };
                 if let Err(err) = client.listen().await {
                     let _ = client.close().await;
+                    let _ = loc_conn_guard.close().await;
                     log::warn!(
                         "[{}]: Failed to listen on turn.Client {} {}",
                         agent_internal2.get_name(),
@@ -946,6 +1047,7 @@ impl Agent {
                     Ok(conn) => Arc::new(conn),
                     Err(err) => {
                         let _ = client.close().await;
+                        let _ = loc_conn_guard.close().await;
                         log::warn!(
                             "[{}]: Failed to allocate on turn.Client {} {}",
                             agent_internal2.get_name(),
@@ -956,7 +1058,16 @@ impl Agent {
                     }
                 };
 
-                let raddr = relay_conn.local_addr()?;
+                let raddr = match relay_conn.local_addr() {
+                    Ok(addr) => addr,
+                    Err(err) => {
+                        let _ = relay_conn.close().await;
+                        let _ = client.close().await;
+                        let _ = loc_conn_guard.close().await;
+                        return Err(err.into());
+                    }
+                };
+                let loc_conn_err = Arc::clone(&loc_conn_guard);
                 let relay_config = CandidateRelayConfig {
                     base_config: CandidateBaseConfig {
                         network: network.clone(),
@@ -972,11 +1083,12 @@ impl Agent {
                 };
 
                 let candidate: Arc<dyn Candidate + Send + Sync> =
-                    match relay_config.new_candidate_relay() {
+                    match relay_config.new_candidate_relay_with_loc_conn(Some(loc_conn_guard)) {
                         Ok(candidate) => Arc::new(candidate),
                         Err(err) => {
                             let _ = relay_conn.close().await;
                             let _ = client.close().await;
+                            let _ = loc_conn_err.close().await;
                             log::warn!(
                                 "[{}]: Failed to create relay candidate: {} {}: {}",
                                 agent_internal2.get_name(),

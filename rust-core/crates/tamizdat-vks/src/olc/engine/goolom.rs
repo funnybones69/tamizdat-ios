@@ -8,18 +8,22 @@
 //!   - `webrtcIceCandidate`, `ack`, `ping`/`pong`, conference termination detection
 //!   - Dual `RTCPeerConnection` (sub + pub) via `webrtc` crate with VP8 video track & DataChannel
 
+use std::collections::HashMap;
 use std::io;
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use parking_lot::{Mutex, RwLock};
 use serde_json::{json, Value};
+use tokio::net::TcpStream;
 use tokio::sync::{mpsc, Notify};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use uuid::Uuid;
 use webrtc::api::interceptor_registry::register_default_interceptors;
 use webrtc::api::media_engine::MediaEngine;
@@ -36,6 +40,7 @@ use webrtc::peer_connection::policy::ice_transport_policy::RTCIceTransportPolicy
 use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
 use webrtc::peer_connection::RTCPeerConnection;
 use webrtc::rtp::codecs::vp8::Vp8Packet;
+use webrtc::rtp::packet::Packet as RtpPacket;
 use webrtc::rtp::packetizer::Depacketizer;
 use webrtc::rtp_transceiver::rtp_codec::{RTCRtpCodecCapability, RTPCodecType};
 use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSample;
@@ -44,11 +49,253 @@ use webrtc::track::track_local::TrackLocal;
 use crate::olc::engine::{
     normalise_ice_servers, EngineConfig, EngineSession, SessionCallbacks, VideoSampleCallback,
 };
-use crate::olc::protect::{build_http_client, NetOptions};
+use crate::olc::protect::{build_http_client, resolve_via_dns_server, NetOptions};
 
 pub const MAX_DATACHANNEL_MESSAGE: usize = 12_288;
+/// Matches the default WebRTC NACK generator window (8192 packets) so retransmitted RTP packets
+/// are never dropped by SRTP replay protection as duplicates.
+pub const SRTP_REPLAY_PROTECTION_WINDOW: usize = 8_192;
+pub const RTP_REORDER_WINDOW: usize = 32;
+pub const RTP_REORDER_HOLE_WAIT: Duration = Duration::from_millis(100);
+pub const MAX_ASSEMBLED_FRAME_SIZE: usize = 64 * 1024;
 const DEFAULT_TELEMETRY_INTERVAL: Duration = Duration::from_secs(20);
+const WS_PING_INTERVAL: Duration = Duration::from_secs(20);
+const WS_READ_TIMEOUT: Duration = Duration::from_secs(60);
+const WS_TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const TX_QUEUE_CAPACITY: usize = 256;
+
+/// RFC 1982 wrap-around aware sequence number comparison (`a < b`).
+#[inline]
+pub fn rtp_seq_less(a: u16, b: u16) -> bool {
+    (a.wrapping_sub(b) & 0x8000) != 0
+}
+
+/// Bounded RTP sequence reorder buffer matching Go `vp8channel/rtp_reader.go`.
+/// Absorbs SFU reordering up to `window` packets and skips permanent holes after
+/// `hole_wait` so SFU frame thinning never stalls delivery.
+pub struct RtpReorderBuffer {
+    pkts: HashMap<u16, RtpPacket>,
+    next_seq: u16,
+    started: bool,
+    hole_since: Option<Instant>,
+    hole_seq: Option<u16>,
+    window: usize,
+    hole_wait: Duration,
+}
+
+impl Default for RtpReorderBuffer {
+    fn default() -> Self {
+        Self::new(RTP_REORDER_WINDOW, RTP_REORDER_HOLE_WAIT)
+    }
+}
+
+impl RtpReorderBuffer {
+    pub fn new(window: usize, hole_wait: Duration) -> Self {
+        Self {
+            pkts: HashMap::with_capacity(window.max(1)),
+            next_seq: 0,
+            started: false,
+            hole_since: None,
+            hole_seq: None,
+            window: window.max(1),
+            hole_wait,
+        }
+    }
+
+    pub fn push(&mut self, pkt: RtpPacket, now: Instant, mut deliver: impl FnMut(RtpPacket)) {
+        let seq = pkt.header.sequence_number;
+        if !self.started {
+            self.started = true;
+            self.next_seq = seq;
+        }
+        if rtp_seq_less(seq, self.next_seq) {
+            return;
+        }
+        self.pkts.insert(seq, pkt);
+
+        if self.pkts.len() > self.window {
+            self.skip_to_oldest();
+        }
+        self.drain(&mut deliver);
+
+        if self.pkts.is_empty() {
+            self.hole_since = None;
+            self.hole_seq = None;
+            return;
+        }
+        if self.hole_seq != Some(self.next_seq) {
+            self.hole_seq = Some(self.next_seq);
+            self.hole_since = Some(now);
+            return;
+        }
+        if let Some(since) = self.hole_since {
+            if now.saturating_duration_since(since) < self.hole_wait {
+                return;
+            }
+        }
+        self.skip_to_oldest();
+        self.drain(&mut deliver);
+        if self.pkts.is_empty() {
+            self.hole_since = None;
+            self.hole_seq = None;
+        } else {
+            self.hole_since = Some(now);
+            self.hole_seq = Some(self.next_seq);
+        }
+    }
+
+    fn drain(&mut self, deliver: &mut impl FnMut(RtpPacket)) {
+        while let Some(pkt) = self.pkts.remove(&self.next_seq) {
+            self.next_seq = self.next_seq.wrapping_add(1);
+            deliver(pkt);
+        }
+    }
+
+    fn skip_to_oldest(&mut self) {
+        let mut oldest: Option<u16> = None;
+        for &seq in self.pkts.keys() {
+            if oldest.is_none_or(|o| rtp_seq_less(seq, o)) {
+                oldest = Some(seq);
+            }
+        }
+        if let Some(o) = oldest {
+            self.next_seq = o;
+        }
+    }
+}
+
+/// Sequence-checked VP8 RTP frame assembler with a strict `max_frame_size` cap so
+/// lost markers or dropped fragments never stitch unrelated frames or grow unboundedly.
+pub struct Vp8FrameAssembler {
+    depkt: Vp8Packet,
+    frame_buf: Vec<u8>,
+    last_seq: Option<u16>,
+    frame_valid: bool,
+    max_frame_size: usize,
+}
+
+impl Default for Vp8FrameAssembler {
+    fn default() -> Self {
+        Self::new(MAX_ASSEMBLED_FRAME_SIZE)
+    }
+}
+
+impl Vp8FrameAssembler {
+    pub fn new(max_frame_size: usize) -> Self {
+        Self {
+            depkt: Vp8Packet::default(),
+            frame_buf: Vec::with_capacity(max_frame_size.min(64 * 1024)),
+            last_seq: None,
+            frame_valid: false,
+            max_frame_size,
+        }
+    }
+
+    pub fn process_rtp(&mut self, pkt: &RtpPacket) -> Option<Vec<u8>> {
+        let seq = pkt.header.sequence_number;
+        if let Some(prev) = self.last_seq {
+            if seq != prev.wrapping_add(1) {
+                self.frame_valid = false;
+                self.frame_buf.clear();
+            }
+        }
+        self.last_seq = Some(seq);
+
+        let Ok(part) = self.depkt.depacketize(&pkt.payload) else {
+            self.frame_valid = false;
+            self.frame_buf.clear();
+            return None;
+        };
+
+        if self.depkt.s != 0 && self.depkt.pid == 0 {
+            self.frame_buf.clear();
+            self.frame_valid = true;
+        }
+
+        if !self.frame_valid {
+            return None;
+        }
+
+        if self.frame_buf.len() + part.len() > self.max_frame_size {
+            self.frame_valid = false;
+            self.frame_buf.clear();
+            return None;
+        }
+
+        self.frame_buf.extend_from_slice(&part);
+        if !pkt.header.marker {
+            return None;
+        }
+
+        self.frame_valid = false;
+        if self.frame_buf.is_empty() {
+            return None;
+        }
+        let frame = self.frame_buf.clone();
+        self.frame_buf.clear();
+        Some(frame)
+    }
+}
+
+async fn connect_ws_with_dns(
+    ws_url: &str,
+    dns_server: &str,
+) -> anyhow::Result<WebSocketStream<MaybeTlsStream<TcpStream>>> {
+    let dns = dns_server.trim();
+    if dns.is_empty() {
+        let (ws_stream, _) = tokio_tungstenite::connect_async(ws_url).await?;
+        return Ok(ws_stream);
+    }
+
+    let parsed = url::Url::parse(ws_url)?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| anyhow::anyhow!("goolom: ws URL missing host"))?;
+    let port = parsed
+        .port_or_known_default()
+        .ok_or_else(|| anyhow::anyhow!("goolom: ws URL missing port"))?;
+
+    let ips = resolve_via_dns_server(host, dns)
+        .await
+        .map_err(|e| anyhow::anyhow!("goolom: DNS resolve {host} via {dns} failed: {e}"))?;
+
+    let mut ordered = Vec::with_capacity(ips.len());
+    ordered.extend(ips.iter().copied().filter(|ip| ip.is_ipv4()));
+    ordered.extend(ips.iter().copied().filter(|ip| ip.is_ipv6()));
+
+    let mut last_err = None;
+    let mut connected_tcp = None;
+    for ip in ordered {
+        let sa = SocketAddr::new(ip, port);
+        match tokio::time::timeout(WS_TCP_CONNECT_TIMEOUT, TcpStream::connect(sa)).await {
+            Ok(Ok(stream)) => {
+                let _ = stream.set_nodelay(true);
+                connected_tcp = Some(stream);
+                break;
+            }
+            Ok(Err(e)) => last_err = Some(e),
+            Err(_) => {
+                last_err = Some(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("TCP connect timeout to {sa}"),
+                ));
+            }
+        }
+    }
+    let tcp = connected_tcp.ok_or_else(|| {
+        anyhow::anyhow!(
+            "goolom: TCP connect to {host}:{port} via DNS {dns} failed: {}",
+            last_err
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "no resolved addresses".to_owned())
+        )
+    })?;
+
+    // Preserve URL host for HTTP Host header + TLS SNI verification while dialing resolved IP.
+    let (ws_stream, _) =
+        tokio_tungstenite::client_async_tls_with_config(ws_url, tcp, None, None).await?;
+    Ok(ws_stream)
+}
 
 fn spawn_fifo_writer<T, F, Fut>(
     closed: Arc<AtomicBool>,
@@ -130,12 +377,12 @@ pub struct GoolomSession {
     pc_pub: RwLock<Option<Arc<RTCPeerConnection>>>,
     dc_tx: RwLock<Option<mpsc::Sender<Bytes>>>,
     video_tx: RwLock<Option<mpsc::Sender<Sample>>>,
-    ws_tx: RwLock<Option<mpsc::UnboundedSender<String>>>,
+    ws_tx: RwLock<Option<mpsc::UnboundedSender<WsMessage>>>,
     sub_ready: Arc<AtomicBool>,
     pub_ready: Arc<AtomicBool>,
     closed: Arc<AtomicBool>,
     closed_notify: Arc<Notify>,
-    tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    tasks: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
 }
 
 impl GoolomSession {
@@ -162,13 +409,13 @@ impl GoolomSession {
             pub_ready: Arc::new(AtomicBool::new(false)),
             closed: Arc::new(AtomicBool::new(false)),
             closed_notify: Arc::new(Notify::new()),
-            tasks: Mutex::new(Vec::new()),
+            tasks: Arc::new(Mutex::new(Vec::new())),
         })
     }
 
-    fn send_json(tx: &mpsc::UnboundedSender<String>, val: &Value) {
+    fn send_json(tx: &mpsc::UnboundedSender<WsMessage>, val: &Value) {
         if let Ok(s) = serde_json::to_string(val) {
-            let _ = tx.send(s);
+            let _ = tx.send(WsMessage::Text(s.into()));
         }
     }
 
@@ -301,19 +548,27 @@ impl GoolomSession {
         }
     }
 
-    async fn build_api() -> anyhow::Result<webrtc::api::API> {
-        let mut m = MediaEngine::default();
-        m.register_default_codecs()?;
-        let mut registry = Registry::new();
-        registry = register_default_interceptors(registry, &mut m)?;
+    pub fn build_setting_engine(force_tcp: bool) -> SettingEngine {
         let mut se = SettingEngine::default();
-        let force_tcp = env_flag_enabled("VKS_FORCE_TCP");
         let net_types = if force_tcp {
             vec![NetworkType::Tcp4]
         } else {
             vec![NetworkType::Udp4, NetworkType::Tcp4]
         };
         se.set_network_types(net_types);
+        // Match/exceed default NACK generator window (8192) so SFU retransmissions are never
+        // rejected as SRTP replay duplicates (`srtp index=...: duplicated` storm).
+        se.set_srtp_replay_protection_window(SRTP_REPLAY_PROTECTION_WINDOW);
+        se.set_srtcp_replay_protection_window(SRTP_REPLAY_PROTECTION_WINDOW);
+        se
+    }
+
+    async fn build_api() -> anyhow::Result<webrtc::api::API> {
+        let mut m = MediaEngine::default();
+        m.register_default_codecs()?;
+        let mut registry = Registry::new();
+        registry = register_default_interceptors(registry, &mut m)?;
+        let se = Self::build_setting_engine(env_flag_enabled("VKS_FORCE_TCP"));
         Ok(APIBuilder::new()
             .with_media_engine(m)
             .with_interceptor_registry(registry)
@@ -358,28 +613,49 @@ impl EngineSession for GoolomSession {
         }
         let wants_video = self.callbacks.video_handler.read().is_some();
 
-        // 1. Open WebSocket signaling and send `hello` BEFORE creating PeerConnections.
-        //    In `webrtc` 0.14, `RTCPeerConnection::set_configuration()` does NOT update
-        //    `ice_gatherer.validated_servers`; ICE/TURN servers MUST be supplied at
-        //    `new_peer_connection()` time from `serverHello`.
-        let (ws_stream, _) = tokio_tungstenite::connect_async(&self.cfg.url).await?;
+        // 1. Wire optional custom UDP DNS into vendored `webrtc-ice` BEFORE PeerConnection creation
+        //    and open WebSocket signaling using the same custom DNS server (avoiding iOS utun DNS deadlock).
+        if !self.cfg.dns_server.trim().is_empty() {
+            webrtc::ice::set_custom_dns_server(Some(self.cfg.dns_server.trim().to_owned()));
+        }
+
+        let ws_stream = connect_ws_with_dns(&self.cfg.url, &self.cfg.dns_server).await?;
         let (mut ws_sink, mut ws_rx) = ws_stream.split();
-        let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel::<WsMessage>();
         *self.ws_tx.write() = Some(out_tx.clone());
 
         // WS writer task
         let closed_w = Arc::clone(&self.closed);
         let write_h = tokio::spawn(async move {
-            while let Some(txt) = out_rx.recv().await {
+            while let Some(msg) = out_rx.recv().await {
                 if closed_w.load(Ordering::Acquire) {
                     break;
                 }
-                if ws_sink.send(WsMessage::Text(txt.into())).await.is_err() {
+                if ws_sink.send(msg).await.is_err() {
                     break;
                 }
             }
         });
         self.tasks.lock().push(write_h);
+
+        // Periodic WebSocket Ping keepalive so half-open signaling links fail promptly.
+        let closed_ping = Arc::clone(&self.closed);
+        let ping_tx = out_tx.clone();
+        let ping_h = tokio::spawn(async move {
+            let mut iv = tokio::time::interval(WS_PING_INTERVAL);
+            iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            iv.tick().await;
+            loop {
+                iv.tick().await;
+                if closed_ping.load(Ordering::Acquire) {
+                    break;
+                }
+                if ping_tx.send(WsMessage::Ping(Bytes::new())).is_err() {
+                    break;
+                }
+            }
+        });
+        self.tasks.lock().push(ping_h);
 
         // Send initial hello
         Self::send_json(&out_tx, &self.build_hello(wants_video));
@@ -397,10 +673,17 @@ impl EngineSession for GoolomSession {
             let next_msg = tokio::time::timeout(rem, ws_rx.next())
                 .await
                 .map_err(|_| anyhow::anyhow!("goolom: serverHello timeout"))?;
-            let Some(Ok(msg)) = next_msg else {
-                let _ = self.close();
-                anyhow::bail!("goolom: websocket closed before serverHello");
+            let msg = match next_msg {
+                Some(Ok(m)) => m,
+                _ => {
+                    let _ = self.close();
+                    anyhow::bail!("goolom: websocket closed before serverHello");
+                }
             };
+            if let WsMessage::Ping(p) = msg {
+                let _ = out_tx.send(WsMessage::Pong(p));
+                continue;
+            }
             let WsMessage::Text(txt) = msg else {
                 continue;
             };
@@ -493,30 +776,43 @@ impl EngineSession for GoolomSession {
         *self.pc_sub.write() = Some(Arc::clone(&pc_sub));
         *self.pc_pub.write() = Some(Arc::clone(&pc_pub));
 
-        // Wire remote video VP8 depacketizer -> video_handler callback.
+        // Wire remote video VP8 reorder buffer + sequence-checked depacketizer -> video_handler callback.
         let cbs_track = Arc::clone(&self.callbacks);
+        let closed_track = Arc::clone(&self.closed);
+        let tasks_track = Arc::clone(&self.tasks);
         pc_sub.on_track(Box::new(move |track, _receiver, _transceiver| {
             let cbs = Arc::clone(&cbs_track);
+            let closed = Arc::clone(&closed_track);
+            let tasks = Arc::clone(&tasks_track);
             Box::pin(async move {
                 if track.kind() != RTPCodecType::Video {
+                    let drain_h = tokio::spawn(async move {
+                        while !closed.load(Ordering::Acquire) {
+                            if track.read_rtp().await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                    tasks.lock().push(drain_h);
                     return;
                 }
-                let mut depkt = Vp8Packet::default();
-                let mut frame_buf = Vec::with_capacity(64 * 1024);
-                while let Ok((pkt, _)) = track.read_rtp().await {
-                    if let Ok(part) = depkt.depacketize(&pkt.payload) {
-                        if depkt.s != 0 && depkt.pid == 0 {
-                            frame_buf.clear();
-                        }
-                        frame_buf.extend_from_slice(&part);
-                        if pkt.header.marker && !frame_buf.is_empty() {
-                            if let Some(cb) = cbs.video_handler.read().clone() {
-                                cb(&frame_buf);
+                let read_track_h = tokio::spawn(async move {
+                    let mut reorder = RtpReorderBuffer::default();
+                    let mut assembler = Vp8FrameAssembler::default();
+                    while !closed.load(Ordering::Acquire) {
+                        let Ok((pkt, _)) = track.read_rtp().await else {
+                            break;
+                        };
+                        reorder.push(pkt, Instant::now(), |ordered| {
+                            if let Some(frame) = assembler.process_rtp(&ordered) {
+                                if let Some(cb) = cbs.video_handler.read().clone() {
+                                    cb(&frame);
+                                }
                             }
-                            frame_buf.clear();
-                        }
+                        });
                     }
-                }
+                });
+                tasks.lock().push(read_track_h);
             })
         }));
 
@@ -547,21 +843,63 @@ impl EngineSession for GoolomSession {
 
         let ready_notify = Arc::new(Notify::new());
         let sub_flag = Arc::clone(&self.sub_ready);
+        let pub_flag_for_sub = Arc::clone(&self.pub_ready);
         let ready_sub = Arc::clone(&ready_notify);
+        let closed_sub = Arc::clone(&self.closed);
+        let notify_sub = Arc::clone(&self.closed_notify);
+        let cbs_sub = Arc::clone(&self.callbacks);
         pc_sub.on_peer_connection_state_change(Box::new(move |st| {
-            if st == RTCPeerConnectionState::Connected {
-                sub_flag.store(true, Ordering::Release);
-                ready_sub.notify_waiters();
+            match st {
+                RTCPeerConnectionState::Connected => {
+                    sub_flag.store(true, Ordering::Release);
+                    ready_sub.notify_waiters();
+                }
+                RTCPeerConnectionState::Disconnected => {
+                    sub_flag.store(false, Ordering::Release);
+                }
+                RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed => {
+                    sub_flag.store(false, Ordering::Release);
+                    if !pub_flag_for_sub.load(Ordering::Acquire) {
+                        let was_closed = closed_sub.swap(true, Ordering::AcqRel);
+                        notify_sub.notify_waiters();
+                        ready_sub.notify_waiters();
+                        if !was_closed {
+                            cbs_sub.fire_reconnect();
+                        }
+                    }
+                }
+                _ => {}
             }
             Box::pin(async {})
         }));
 
         let pub_flag = Arc::clone(&self.pub_ready);
+        let sub_flag_for_pub = Arc::clone(&self.sub_ready);
         let ready_pub = Arc::clone(&ready_notify);
+        let closed_pub = Arc::clone(&self.closed);
+        let notify_pub = Arc::clone(&self.closed_notify);
+        let cbs_pub = Arc::clone(&self.callbacks);
         pc_pub.on_peer_connection_state_change(Box::new(move |st| {
-            if st == RTCPeerConnectionState::Connected {
-                pub_flag.store(true, Ordering::Release);
-                ready_pub.notify_waiters();
+            match st {
+                RTCPeerConnectionState::Connected => {
+                    pub_flag.store(true, Ordering::Release);
+                    ready_pub.notify_waiters();
+                }
+                RTCPeerConnectionState::Disconnected => {
+                    pub_flag.store(false, Ordering::Release);
+                }
+                RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed => {
+                    pub_flag.store(false, Ordering::Release);
+                    if !sub_flag_for_pub.load(Ordering::Acquire) {
+                        let was_closed = closed_pub.swap(true, Ordering::AcqRel);
+                        notify_pub.notify_waiters();
+                        ready_pub.notify_waiters();
+                        if !was_closed {
+                            cbs_pub.fire_reconnect();
+                        }
+                    }
+                }
+                _ => {}
             }
             Box::pin(async {})
         }));
@@ -643,8 +981,12 @@ impl EngineSession for GoolomSession {
                 let rid_t = room_id.clone();
                 let name_t = name.clone();
                 let ref_t = referer.clone();
+                let dns_t = self.cfg.dns_server.clone();
                 let tel_h = tokio::spawn(async move {
-                    let client = build_http_client(&NetOptions::default());
+                    let client = build_http_client(&NetOptions {
+                        dns_server: dns_t,
+                        ..Default::default()
+                    });
                     let mut iv = tokio::time::interval(Duration::from_millis(interval_ms as u64));
                     let mut first = true;
                     while !closed_t.load(Ordering::Acquire) {
@@ -699,6 +1041,7 @@ impl EngineSession for GoolomSession {
 
         let read_h = tokio::spawn(async move {
             let mut pub_sent = false;
+            let mut ended_conference = false;
             let mut buffered = std::collections::VecDeque::from(pending_msgs);
             loop {
                 if closed_sig.load(Ordering::Acquire) {
@@ -707,16 +1050,32 @@ impl EngineSession for GoolomSession {
                 let val = if let Some(v) = buffered.pop_front() {
                     v
                 } else {
-                    let Some(Ok(msg)) = ws_rx.next().await else {
+                    let next_item = match tokio::time::timeout(WS_READ_TIMEOUT, ws_rx.next()).await
+                    {
+                        Ok(item) => item,
+                        Err(_) => {
+                            tracing::warn!("goolom: websocket read timeout ({WS_READ_TIMEOUT:?})");
+                            break;
+                        }
+                    };
+                    let Some(Ok(msg)) = next_item else {
                         break;
                     };
-                    let WsMessage::Text(txt) = msg else {
-                        continue;
-                    };
-                    let Ok(v) = serde_json::from_str::<Value>(&txt) else {
-                        continue;
-                    };
-                    v
+                    match msg {
+                        WsMessage::Text(txt) => {
+                            let Ok(v) = serde_json::from_str::<Value>(&txt) else {
+                                continue;
+                            };
+                            v
+                        }
+                        WsMessage::Ping(p) => {
+                            let _ = tx_sig.send(WsMessage::Pong(p));
+                            continue;
+                        }
+                        WsMessage::Pong(_) => continue,
+                        WsMessage::Close(_) => break,
+                        _ => continue,
+                    }
                 };
                 let uid = val.get("uid").and_then(Value::as_str).unwrap_or("");
 
@@ -748,8 +1107,8 @@ impl EngineSession for GoolomSession {
                 }
 
                 if val.get("bye").is_some() || val.get("conferenceEnded").is_some() {
+                    ended_conference = true;
                     cbs_sig.fire_ended("conference ended");
-                    notify_sig.notify_waiters();
                     break;
                 }
 
@@ -855,10 +1214,12 @@ impl EngineSession for GoolomSession {
                     }
                 }
             }
-            if !closed_sig.load(Ordering::Acquire) {
+            // Set `closed` BEFORE `notify_waiters()` so `watch_connection()` never hits a lost wakeup.
+            let was_closed = closed_sig.swap(true, Ordering::AcqRel);
+            notify_sig.notify_waiters();
+            if !was_closed && !ended_conference {
                 cbs_sig.fire_reconnect();
             }
-            notify_sig.notify_waiters();
         });
 
         self.tasks.lock().push(read_h);
@@ -866,6 +1227,10 @@ impl EngineSession for GoolomSession {
         // Wait up to 25s for subscriber or publisher PC to connect.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
         while !self.sub_ready.load(Ordering::Acquire) && !self.pub_ready.load(Ordering::Acquire) {
+            if self.closed.load(Ordering::Acquire) {
+                let _ = self.close();
+                anyhow::bail!("goolom: closed before media connected");
+            }
             if tokio::time::Instant::now() >= deadline {
                 let _ = self.close();
                 anyhow::bail!("goolom: subscriber/publisher media connect timeout");
@@ -963,9 +1328,13 @@ impl EngineSession for GoolomSession {
     }
 
     async fn watch_connection(&self) {
-        if !self.closed.load(Ordering::Acquire) {
-            self.closed_notify.notified().await;
+        let notified = self.closed_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.closed.load(Ordering::Acquire) {
+            return;
         }
+        notified.await;
     }
 
     fn can_send(&self) -> bool {
@@ -985,12 +1354,27 @@ impl EngineSession for GoolomSession {
 impl Drop for GoolomSession {
     fn drop(&mut self) {
         self.closed.store(true, Ordering::Release);
+        self.sub_ready.store(false, Ordering::Release);
+        self.pub_ready.store(false, Ordering::Release);
         *self.ws_tx.write() = None;
         *self.dc_tx.write() = None;
         *self.video_tx.write() = None;
         for h in self.tasks.lock().drain(..) {
             h.abort();
         }
+        let sub = self.pc_sub.write().take();
+        let pub_pc = self.pc_pub.write().take();
+        if (sub.is_some() || pub_pc.is_some()) && tokio::runtime::Handle::try_current().is_ok() {
+            tokio::spawn(async move {
+                if let Some(p) = sub {
+                    let _ = p.close().await;
+                }
+                if let Some(p) = pub_pc {
+                    let _ = p.close().await;
+                }
+            });
+        }
+        self.closed_notify.notify_waiters();
     }
 }
 

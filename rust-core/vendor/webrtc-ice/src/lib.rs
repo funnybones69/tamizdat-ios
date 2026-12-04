@@ -4,6 +4,7 @@
 pub mod agent;
 pub mod candidate;
 pub mod control;
+pub mod dns;
 mod error;
 pub mod external_ip_mapper;
 pub mod mdns;
@@ -20,4 +21,5 @@ pub mod url;
 pub mod use_candidate;
 pub mod util;
 
+pub use dns::{custom_dns_server, resolve_host_udp_dns, set_custom_dns_server};
 pub use error::Error;

@@ -57,6 +57,7 @@ pub struct CandidateBase {
     pub(crate) network: String,
     //CandidateRelay
     pub(crate) relay_client: Option<Arc<turn::client::Client>>,
+    pub(crate) relay_loc_conn: Option<Arc<dyn util::Conn + Send + Sync>>,
 }
 
 impl Default for CandidateBase {
@@ -84,6 +85,7 @@ impl Default for CandidateBase {
             priority_override: 0,
             network: String::new(),
             relay_client: None,
+            relay_loc_conn: None,
         }
     }
 }
@@ -247,6 +249,10 @@ impl Candidate for CandidateBase {
 
         if let Some(relay_client) = &self.relay_client {
             let _ = relay_client.close().await;
+        }
+
+        if let Some(relay_loc_conn) = &self.relay_loc_conn {
+            let _ = relay_loc_conn.close().await;
         }
 
         if let Some(conn) = &self.conn {

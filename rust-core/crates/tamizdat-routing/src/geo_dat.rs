@@ -14,7 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use parking_lot::Mutex;
-use regex::Regex;
+use regex::{Regex, RegexBuilder};
 use thiserror::Error;
 use time::format_description::well_known::Rfc2822;
 use time::OffsetDateTime;
@@ -217,18 +217,25 @@ impl DomainMatcher {
 }
 
 /// Convert a [`DomainRule`] into a compiled [`DomainMatcher`].
+///
+/// Regex patterns preserve their original case (so `\D`, `\S`, `\W`, `\A`, `\Z`
+/// remain intact) and enable case-insensitive matching via `RegexBuilder`.
 pub fn domain_rule_to_matcher(rule: &DomainRule) -> Result<DomainMatcher, GeoError> {
-    let value = rule.value.trim().to_ascii_lowercase();
-    if value.is_empty() {
+    let raw = rule.value.trim();
+    if raw.is_empty() {
         return Err(GeoError::InvalidRule("empty domain rule value".into()));
     }
     match rule.rule_type {
-        DomainRuleType::Plain => Ok(DomainMatcher::Keyword(value)),
-        DomainRuleType::RootDomain => Ok(DomainMatcher::Suffix(value)),
-        DomainRuleType::Regex => Regex::new(&value)
+        DomainRuleType::Plain => Ok(DomainMatcher::Keyword(raw.to_ascii_lowercase())),
+        DomainRuleType::RootDomain => Ok(DomainMatcher::Suffix(raw.to_ascii_lowercase())),
+        DomainRuleType::Regex => RegexBuilder::new(raw)
+            .case_insensitive(true)
+            .size_limit(4 * 1024 * 1024)
+            .dfa_size_limit(512 * 1024)
+            .build()
             .map(DomainMatcher::Regex)
-            .map_err(|e| GeoError::InvalidRule(format!("regex compile {value:?}: {e}"))),
-        DomainRuleType::Full => Ok(DomainMatcher::Full(value)),
+            .map_err(|e| GeoError::InvalidRule(format!("regex compile {raw:?}: {e}"))),
+        DomainRuleType::Full => Ok(DomainMatcher::Full(raw.to_ascii_lowercase())),
     }
 }
 
@@ -316,6 +323,163 @@ impl GeoDB {
             return Ok(None);
         }
         Ok(Some(db))
+    }
+
+    /// Selective multi-source loader: reads only the requested `needed_geoip` and
+    /// `needed_geosite` category names from `.dat` files, skipping every unused
+    /// protobuf entry without decoding or allocating its `Cidr`/`DomainRule` list.
+    ///
+    /// Returns `Ok(None)` when both `needed` sets are empty or no files contributed.
+    pub fn load_selective<P1: AsRef<Path>, P2: AsRef<Path>>(
+        geoip_paths: &[P1],
+        geosite_paths: &[P2],
+        needed_geoip: &HashSet<String>,
+        needed_geosite: &HashSet<String>,
+    ) -> Result<Option<Self>, GeoError> {
+        let mut db = Self::new();
+        let mut loaded = false;
+
+        if !needed_geoip.is_empty() {
+            let norm_ip: HashSet<String> = needed_geoip
+                .iter()
+                .map(|s| normalize_geo_base_name(s))
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !norm_ip.is_empty() {
+                for p in geoip_paths {
+                    let path = p.as_ref();
+                    if path.to_string_lossy().trim().is_empty() {
+                        continue;
+                    }
+                    if db.load_geoip_dat_merge_selective(path, &norm_ip)? {
+                        loaded = true;
+                    }
+                }
+            }
+        }
+
+        if !needed_geosite.is_empty() {
+            let norm_site: HashSet<String> = needed_geosite
+                .iter()
+                .map(|s| normalize_geo_base_name(s))
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !norm_site.is_empty() {
+                for p in geosite_paths {
+                    let path = p.as_ref();
+                    if path.to_string_lossy().trim().is_empty() {
+                        continue;
+                    }
+                    if db.load_geosite_dat_merge_selective(path, &norm_site)? {
+                        loaded = true;
+                    }
+                }
+            }
+        }
+
+        if !loaded {
+            return Ok(None);
+        }
+        for v in db.geoip.values_mut() {
+            v.shrink_to_fit();
+        }
+        db.geoip.shrink_to_fit();
+        for v in db.geosite.values_mut() {
+            v.shrink_to_fit();
+        }
+        db.geosite.shrink_to_fit();
+        Ok(Some(db))
+    }
+
+    fn load_geoip_dat_merge_selective(
+        &mut self,
+        path: &Path,
+        needed: &HashSet<String>,
+    ) -> Result<bool, GeoError> {
+        let data = match std::fs::read(path) {
+            Ok(d) => d,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                warn!(
+                    "configured geoip.dat at {:?} not found, falling back to curated in-tree shortlist",
+                    path
+                );
+                return Ok(false);
+            }
+            Err(e) => {
+                return Err(GeoError::Io {
+                    path: path.display().to_string(),
+                    source: e,
+                });
+            }
+        };
+        let entries = parse_geoip_list_selective(&data, needed)
+            .map_err(|e| GeoError::Proto(format!("parse geoip dat {:?}: {e}", path)))?;
+        for entry in entries {
+            let key = normalize_geo_name(&entry.country_code);
+            if key.is_empty() {
+                continue;
+            }
+            let bucket = self.geoip.entry(key).or_default();
+            let mut seen: HashSet<IpNet> = bucket.iter().copied().collect();
+            for prefix in entry.cidr {
+                if seen.insert(prefix) {
+                    bucket.push(prefix);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    fn load_geosite_dat_merge_selective(
+        &mut self,
+        path: &Path,
+        needed: &HashSet<String>,
+    ) -> Result<bool, GeoError> {
+        let data = match std::fs::read(path) {
+            Ok(d) => d,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                warn!(
+                    "configured geosite.dat at {:?} not found, falling back to curated in-tree shortlist",
+                    path
+                );
+                return Ok(false);
+            }
+            Err(e) => {
+                return Err(GeoError::Io {
+                    path: path.display().to_string(),
+                    source: e,
+                });
+            }
+        };
+        let entries = parse_geosite_list_selective(&data, needed)
+            .map_err(|e| GeoError::Proto(format!("parse geosite dat {:?}: {e}", path)))?;
+        for entry in entries {
+            let key = normalize_geo_name(&entry.country_code);
+            if key.is_empty() {
+                continue;
+            }
+            let bucket = self.geosite.entry(key).or_default();
+            let mut index_by_key: HashMap<(DomainRuleType, String), usize> = bucket
+                .iter()
+                .enumerate()
+                .map(|(i, r)| ((r.rule_type, r.value.clone()), i))
+                .collect();
+            for rule in entry.domain {
+                let rk = (rule.rule_type, rule.value.clone());
+                if let Some(&idx) = index_by_key.get(&rk) {
+                    for attr in rule.attributes {
+                        if !bucket[idx].attributes.contains(&attr) {
+                            bucket[idx].attributes.push(attr);
+                        }
+                    }
+                } else {
+                    let idx = bucket.len();
+                    bucket.push(rule);
+                    index_by_key.insert(rk, idx);
+                }
+            }
+        }
+        Ok(true)
     }
 
     fn load_geoip_dat_merge(&mut self, path: &Path) -> Result<bool, GeoError> {
@@ -548,6 +712,39 @@ pub fn normalize_geo_name(name: &str) -> String {
     s
 }
 
+/// Normalize a geo group name and strip any `@attr` suffix (`geosite:google@cn` -> `"google"`).
+pub fn normalize_geo_base_name(name: &str) -> String {
+    let norm = normalize_geo_name(name);
+    let (base, _) = split_geo_attrs(&norm);
+    base.to_string()
+}
+
+/// Selectively load only the requested GeoIP categories from `paths`, skipping
+/// all unneeded protobuf entries without decoding or allocating their CIDRs.
+pub fn load_geoip_categories<P: AsRef<Path>>(
+    paths: &[P],
+    needed: &HashSet<String>,
+) -> Result<HashMap<String, Vec<IpNet>>, GeoError> {
+    let empty: &[PathBuf] = &[];
+    let empty_site = HashSet::new();
+    Ok(GeoDB::load_selective(paths, empty, needed, &empty_site)?
+        .map(|db| db.geoip)
+        .unwrap_or_default())
+}
+
+/// Selectively load only the requested GeoSite categories from `paths`, skipping
+/// all unneeded protobuf entries without decoding or allocating their rules.
+pub fn load_geosite_categories<P: AsRef<Path>>(
+    paths: &[P],
+    needed: &HashSet<String>,
+) -> Result<HashMap<String, Vec<DomainRule>>, GeoError> {
+    let empty: &[PathBuf] = &[];
+    let empty_ip = HashSet::new();
+    Ok(GeoDB::load_selective(empty, paths, &empty_ip, needed)?
+        .map(|db| db.geosite)
+        .unwrap_or_default())
+}
+
 // ============================================================================
 // Curated In-Tree Fallback (port of `node/geoip_curated.go`)
 // ============================================================================
@@ -773,6 +970,21 @@ fn next_proto_field(mut data: &[u8]) -> Result<(ProtoField<'_>, &[u8]), GeoError
     }
 }
 
+/// Fast scan of a `GeoIP` / `GeoSite` entry protobuf message for field 1 (`country_code`).
+///
+/// In Xray/V2Ray `.dat` files field 1 appears first, so skipping an unneeded
+/// entry inspects only a few bytes and performs zero allocations for its body.
+fn peek_entry_country_code(mut data: &[u8]) -> Result<Option<&[u8]>, GeoError> {
+    while !data.is_empty() {
+        let (field, rest) = next_proto_field(data)?;
+        data = rest;
+        if field.num == 1 && field.wire_type == 2 {
+            return Ok(Some(field.bytes));
+        }
+    }
+    Ok(None)
+}
+
 /// Decode an Xray/V2Ray `GeoIPList` protobuf payload.
 pub fn parse_geoip_list(mut data: &[u8]) -> Result<Vec<GeoIP>, GeoError> {
     let mut out = Vec::new();
@@ -781,6 +993,30 @@ pub fn parse_geoip_list(mut data: &[u8]) -> Result<Vec<GeoIP>, GeoError> {
         data = rest;
         if field.num == 1 && field.wire_type == 2 {
             out.push(parse_geoip_message(field.bytes)?);
+        }
+    }
+    Ok(out)
+}
+
+/// Selectively decode only `GeoIP` entries whose normalized `country_code` is in `needed`.
+pub fn parse_geoip_list_selective(
+    mut data: &[u8],
+    needed: &HashSet<String>,
+) -> Result<Vec<GeoIP>, GeoError> {
+    if needed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    while !data.is_empty() {
+        let (field, rest) = next_proto_field(data)?;
+        data = rest;
+        if field.num == 1 && field.wire_type == 2 {
+            if let Some(code_bytes) = peek_entry_country_code(field.bytes)? {
+                let code = normalize_geo_name(&String::from_utf8_lossy(code_bytes));
+                if needed.contains(&code) {
+                    out.push(parse_geoip_message(field.bytes)?);
+                }
+            }
         }
     }
     Ok(out)
@@ -872,6 +1108,30 @@ pub fn parse_geosite_list(mut data: &[u8]) -> Result<Vec<GeoSite>, GeoError> {
         data = rest;
         if field.num == 1 && field.wire_type == 2 {
             out.push(parse_geosite_message(field.bytes)?);
+        }
+    }
+    Ok(out)
+}
+
+/// Selectively decode only `GeoSite` entries whose normalized `country_code` is in `needed`.
+pub fn parse_geosite_list_selective(
+    mut data: &[u8],
+    needed: &HashSet<String>,
+) -> Result<Vec<GeoSite>, GeoError> {
+    if needed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    while !data.is_empty() {
+        let (field, rest) = next_proto_field(data)?;
+        data = rest;
+        if field.num == 1 && field.wire_type == 2 {
+            if let Some(code_bytes) = peek_entry_country_code(field.bytes)? {
+                let code = normalize_geo_name(&String::from_utf8_lossy(code_bytes));
+                if needed.contains(&code) {
+                    out.push(parse_geosite_message(field.bytes)?);
+                }
+            }
         }
     }
     Ok(out)
@@ -1166,6 +1426,92 @@ impl GeoDBCache {
                     .unwrap_or(true);
                 if should_log {
                     warn!("load geo DB (cached): {err} (using curated fallback)");
+                    guard.last_err_at = Some(Instant::now());
+                }
+                guard.fingerprint = fp;
+                guard.db = None;
+                None
+            }
+        }
+    }
+
+    /// Return a selectively cached `Arc<GeoDB>` containing ONLY `needed_geoip` and
+    /// `needed_geosite` categories, reloading only when relevant file sizes/mtimes
+    /// or the needed category sets change.
+    ///
+    /// When both `needed` sets are empty (or both path lists are empty), clears the
+    /// cache and returns `None` without touching disk.
+    pub fn load_cached_selective(
+        &self,
+        geoip_paths: &[PathBuf],
+        geosite_paths: &[PathBuf],
+        needed_geoip: &HashSet<String>,
+        needed_geosite: &HashSet<String>,
+    ) -> Option<Arc<GeoDB>> {
+        let active_ip_paths: &[PathBuf] = if needed_geoip.is_empty() {
+            &[]
+        } else {
+            geoip_paths
+        };
+        let active_site_paths: &[PathBuf] = if needed_geosite.is_empty() {
+            &[]
+        } else {
+            geosite_paths
+        };
+        if active_ip_paths.is_empty() && active_site_paths.is_empty() {
+            self.clear();
+            return None;
+        }
+        let mut ip_keys: Vec<String> = needed_geoip
+            .iter()
+            .map(|s| normalize_geo_base_name(s))
+            .filter(|s| !s.is_empty())
+            .collect();
+        ip_keys.sort();
+        ip_keys.dedup();
+        let mut site_keys: Vec<String> = needed_geosite
+            .iter()
+            .map(|s| normalize_geo_base_name(s))
+            .filter(|s| !s.is_empty())
+            .collect();
+        site_keys.sort();
+        site_keys.dedup();
+
+        let mut fp = geo_cache_fingerprint(active_ip_paths, active_site_paths);
+        fp.push_str("#ip:");
+        for k in &ip_keys {
+            fp.push_str(k);
+            fp.push(',');
+        }
+        fp.push_str("\n#site:");
+        for k in &site_keys {
+            fp.push_str(k);
+            fp.push(',');
+        }
+        fp.push('\n');
+
+        let mut guard = self.inner.lock();
+        if !guard.fingerprint.is_empty() && guard.fingerprint == fp {
+            return guard.db.clone();
+        }
+        match GeoDB::load_selective(
+            active_ip_paths,
+            active_site_paths,
+            needed_geoip,
+            needed_geosite,
+        ) {
+            Ok(opt_db) => {
+                guard.fingerprint = fp;
+                guard.db = opt_db.map(Arc::new);
+                guard.db.clone()
+            }
+            Err(err) => {
+                let should_log = guard
+                    .last_err_at
+                    .map(|t| t.elapsed() > Duration::from_secs(60))
+                    .unwrap_or(true);
+                if should_log {
+                    warn!("load geo DB (selective cached): {err} (using curated fallback)");
                     guard.last_err_at = Some(Instant::now());
                 }
                 guard.fingerprint = fp;

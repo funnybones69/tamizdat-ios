@@ -244,29 +244,66 @@ pub fn set_cookie_name(sc: &str) -> Option<&str> {
     }
 }
 
-fn set_cookie_value(sc: &str) -> &str {
+pub fn set_cookie_value(sc: &str) -> &str {
     let first = sc.split(';').next().unwrap_or("").trim();
     first.split_once('=').map(|(_, v)| v.trim()).unwrap_or("")
 }
 
-fn parse_http_date_unix(raw: &str) -> Option<i64> {
+pub fn parse_http_date_unix(raw: &str) -> Option<i64> {
     let s = raw.trim();
-    // IMF-fixdate (RFC 7231 / RFC 2822), e.g. "Wed, 21 Oct 2026 07:28:00 GMT"
-    let fmt = time::format_description::parse_borrowed::<2>(
+    let normalized = if let Some(prefix) = s.strip_suffix(" UTC") {
+        format!("{prefix} GMT")
+    } else if let Some(prefix) = s.strip_suffix(" utc") {
+        format!("{prefix} GMT")
+    } else {
+        s.to_owned()
+    };
+    const FORMATS: &[&str] = &[
         "[weekday repr:short], [day padding:zero] [month repr:short] [year] [hour]:[minute]:[second] GMT",
-    )
-    .ok()?;
-    if let Ok(dt) = time::PrimitiveDateTime::parse(s, &fmt) {
-        return Some(dt.assume_utc().unix_timestamp());
-    }
-    // RFC 850 / dash variant: "Wed, 21-Oct-2026 07:28:00 GMT"
-    let fmt2 = time::format_description::parse_borrowed::<2>(
+        "[weekday repr:short], [day padding:none] [month repr:short] [year] [hour]:[minute]:[second] GMT",
         "[weekday repr:short], [day padding:zero]-[month repr:short]-[year] [hour]:[minute]:[second] GMT",
-    )
-    .ok()?;
-    time::PrimitiveDateTime::parse(s, &fmt2)
-        .ok()
-        .map(|dt| dt.assume_utc().unix_timestamp())
+        "[weekday repr:short], [day padding:none]-[month repr:short]-[year] [hour]:[minute]:[second] GMT",
+    ];
+    for pattern in FORMATS {
+        if let Ok(fmt) = time::format_description::parse_borrowed::<2>(pattern) {
+            if let Ok(dt) = time::PrimitiveDateTime::parse(&normalized, &fmt) {
+                return Some(dt.assume_utc().unix_timestamp());
+            }
+        }
+    }
+    None
+}
+
+/// Returns `true` when a `Set-Cookie` header is deleting or immediately expiring the cookie
+/// (empty value, `"deleted"`, `Max-Age <= 0`, or `Expires` in the past).
+pub fn is_deleted_set_cookie(sc: &str) -> bool {
+    let val = set_cookie_value(sc);
+    if val.is_empty() || val.eq_ignore_ascii_case("deleted") {
+        return true;
+    }
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    for part in sc.split(';').skip(1) {
+        if let Some((k, v)) = part.trim().split_once('=') {
+            let k = k.trim();
+            if k.eq_ignore_ascii_case("max-age") {
+                if let Ok(secs) = v.trim().parse::<i64>() {
+                    if secs <= 0 {
+                        return true;
+                    }
+                }
+            } else if k.eq_ignore_ascii_case("expires") {
+                if let Some(u) = parse_http_date_unix(v) {
+                    if u <= now {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 fn set_cookie_expires_unix(sc: &str) -> Option<i64> {
@@ -308,6 +345,9 @@ pub fn merge_cookie_header(
         let Some(name) = set_cookie_name(sc) else {
             continue;
         };
+        if is_deleted_set_cookie(sc) {
+            continue;
+        }
         let value = set_cookie_value(sc).to_owned();
         if let Some(slot) = pairs.iter_mut().find(|(k, _)| k == name) {
             slot.1 = value;

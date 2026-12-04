@@ -5,19 +5,24 @@
 //! `inbound_tag`, `user`, `geoip:` and `geosite:` (including `@attr` / `@!attr`)
 //! matchers, plus flat-text include file expansion.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
-use regex::Regex;
+use regex::{Regex, RegexBuilder, RegexSet, RegexSetBuilder};
 use thiserror::Error;
 use tracing::warn;
 
 use crate::geo_dat::{
-    geoip_cidrs_opt, geosite_matchers_for, normalize_geo_name, DomainMatcher, GeoDB,
+    geoip_cidrs_opt, geosite_rules_for, normalize_geo_base_name, normalize_geo_name, DomainMatcher,
+    DomainRule, DomainRuleType, GeoDB,
 };
 use crate::node::config::Rule;
+
+const REGEX_SIZE_LIMIT: usize = 4 * 1024 * 1024;
+const REGEX_DFA_SIZE_LIMIT: usize = 512 * 1024;
 use crate::node::uri::join_host_port;
 
 /// Network constant for TCP traffic.
@@ -68,12 +73,26 @@ struct PortRange {
 }
 
 /// Pre-compiled routing rule ready for lock-free hot-path evaluation.
+///
+/// Uses O(1) exact domain hash sets, O(label_depth) suffix hash sets, merged
+/// sorted IPv4/IPv6 CIDR interval tables (`O(log N)` binary search), and
+/// batched case-insensitive `RegexSet`s to avoid O(N) linear scans and per-rule
+/// regex NFA/DFA bloat.
 #[derive(Debug, Clone)]
 pub struct CompiledRule {
     pub(crate) tag: String,
-    domains: Vec<DomainMatcher>,
-    cidrs: Vec<IpNet>,
-    src_cidrs: Vec<IpNet>,
+    full_domains: HashSet<String>,
+    suffix_domains: HashSet<String>,
+    keywords: Vec<String>,
+    regex_sets: Vec<RegexSet>,
+    fallback_regexes: Vec<Regex>,
+    has_domain_rules: bool,
+    v4_cidrs: Vec<(u32, u32)>,
+    v6_cidrs: Vec<(u128, u128)>,
+    has_ip_rules: bool,
+    src_v4_cidrs: Vec<(u32, u32)>,
+    src_v6_cidrs: Vec<(u128, u128)>,
+    has_src_ip_rules: bool,
     port_ranges: Vec<PortRange>,
     network: String,
     inbound_tags: HashSet<String>,
@@ -101,33 +120,103 @@ impl CompiledRule {
         if !self.port_ranges.is_empty() && !port_in_ranges(req.target_port, &self.port_ranges) {
             return false;
         }
-        if !self.src_cidrs.is_empty() {
+        if self.has_src_ip_rules {
             let Some(src) = req.source_ip else {
                 return false;
             };
-            if !cidrs_contain(&self.src_cidrs, src) {
+            if !ranges_contain_ip(&self.src_v4_cidrs, &self.src_v6_cidrs, src) {
                 return false;
             }
         }
 
-        if !self.domains.is_empty() {
-            let host = req.target_host.trim_end_matches('.').to_ascii_lowercase();
-            if !self.domains.iter().any(|m| m.matches(&host)) {
+        if self.has_domain_rules {
+            let trimmed = req.target_host.trim_end_matches('.');
+            let host: Cow<'_, str> = if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+                Cow::Owned(trimmed.to_ascii_lowercase())
+            } else {
+                Cow::Borrowed(trimmed)
+            };
+            if !self.matches_domain(host.as_ref()) {
                 return false;
             }
         }
 
-        if !self.cidrs.is_empty() {
+        if self.has_ip_rules {
             let Ok(ip) = req.target_host.parse::<IpAddr>() else {
                 return false;
             };
-            if !cidrs_contain(&self.cidrs, ip) {
+            if !ranges_contain_ip(&self.v4_cidrs, &self.v6_cidrs, ip) {
                 return false;
             }
         }
 
         true
     }
+
+    fn matches_domain(&self, host: &str) -> bool {
+        if !self.full_domains.is_empty() && self.full_domains.contains(host) {
+            return true;
+        }
+        if !self.suffix_domains.is_empty() && matches_suffix_set(&self.suffix_domains, host) {
+            return true;
+        }
+        if !self.keywords.is_empty() && self.keywords.iter().any(|k| host.contains(k.as_str())) {
+            return true;
+        }
+        if !self.regex_sets.is_empty() && self.regex_sets.iter().any(|rs| rs.is_match(host)) {
+            return true;
+        }
+        if !self.fallback_regexes.is_empty()
+            && self.fallback_regexes.iter().any(|re| re.is_match(host))
+        {
+            return true;
+        }
+        false
+    }
+}
+
+/// Collect the deduplicated base `geoip` and `geosite` category names referenced
+/// by `rules` (stripping `@attr` filters so selective `.dat` loaders decode only
+/// the required categories).
+pub fn collect_needed_geo_categories(rules: &[Rule]) -> (HashSet<String>, HashSet<String>) {
+    let mut geoip = HashSet::new();
+    let mut geosite = HashSet::new();
+    for r in rules {
+        for name in &r.geoip {
+            let base = normalize_geo_base_name(name);
+            if !base.is_empty() {
+                geoip.insert(base);
+            }
+        }
+        for name in &r.geosite {
+            let base = normalize_geo_base_name(name);
+            if !base.is_empty() {
+                geosite.insert(base);
+            }
+        }
+        for d in &r.domain {
+            if let Some(name) = geo_prefix_value(d, "geosite") {
+                let base = normalize_geo_base_name(&name);
+                if !base.is_empty() {
+                    geosite.insert(base);
+                }
+            } else if let Some(name) = geo_prefix_value(d, "geoip") {
+                let base = normalize_geo_base_name(&name);
+                if !base.is_empty() {
+                    geoip.insert(base);
+                }
+            }
+        }
+        for c in &r.ip {
+            if let Some(name) = geo_prefix_value(c, "geoip") {
+                let base = normalize_geo_base_name(&name);
+                if !base.is_empty() {
+                    geoip.insert(base);
+                }
+            }
+        }
+    }
+    (geoip, geosite)
 }
 
 /// Compile rules using only the curated in-tree geo fallback.
@@ -149,62 +238,110 @@ pub fn compile_rules_with_geodb(
     Ok(out)
 }
 
+#[derive(Default)]
+struct RuleBuilder {
+    full_domains: HashSet<String>,
+    suffix_domains: HashSet<String>,
+    keyword_set: HashSet<String>,
+    keywords: Vec<String>,
+    regex_patterns: Vec<String>,
+    regex_pattern_set: HashSet<String>,
+    has_reserved_never_domain: bool,
+    raw_cidrs: Vec<IpNet>,
+    raw_src_cidrs: Vec<IpNet>,
+}
+
+impl RuleBuilder {
+    fn push_full(&mut self, val: String) {
+        let norm = val.trim_end_matches('.');
+        if !norm.is_empty() {
+            self.full_domains.insert(norm.to_string());
+        }
+    }
+
+    fn push_suffix(&mut self, val: String) {
+        let norm = val.trim_end_matches('.');
+        if !norm.is_empty() {
+            self.suffix_domains.insert(norm.to_string());
+        }
+    }
+
+    fn push_keyword(&mut self, val: String) {
+        if !val.is_empty() && self.keyword_set.insert(val.clone()) {
+            self.keywords.push(val);
+        }
+    }
+
+    fn push_regex_pattern(&mut self, pattern: String) {
+        if !pattern.is_empty() && self.regex_pattern_set.insert(pattern.clone()) {
+            self.regex_patterns.push(pattern);
+        }
+    }
+
+    fn push_domain_rule(&mut self, rule: &DomainRule) {
+        let raw = rule.value.trim();
+        if raw.is_empty() {
+            return;
+        }
+        match rule.rule_type {
+            DomainRuleType::Plain => self.push_keyword(raw.to_ascii_lowercase()),
+            DomainRuleType::RootDomain => self.push_suffix(raw.to_ascii_lowercase()),
+            DomainRuleType::Full => self.push_full(raw.to_ascii_lowercase()),
+            DomainRuleType::Regex => self.push_regex_pattern(raw.to_string()),
+        }
+    }
+}
+
 fn compile_rule(r: &Rule, geo_db: Option<&GeoDB>) -> Result<CompiledRule, RuleError> {
-    let mut cr = CompiledRule {
-        tag: r.outbound.clone(),
-        domains: Vec::new(),
-        cidrs: Vec::new(),
-        src_cidrs: Vec::new(),
-        port_ranges: Vec::new(),
-        network: String::new(),
-        inbound_tags: HashSet::new(),
-        users: HashSet::new(),
-    };
+    let mut b = RuleBuilder::default();
+    let mut port_ranges = Vec::new();
+    let mut network = String::new();
+    let mut inbound_tags = HashSet::new();
+    let mut users = HashSet::new();
 
     for name in &r.geoip {
-        append_geoip_cidrs(&mut cr, geo_db, name);
+        append_geoip_cidrs(&mut b, geo_db, name);
     }
     for name in &r.geosite {
-        append_geosite_matchers(&mut cr, geo_db, name)?;
+        append_geosite_rules(&mut b, geo_db, name);
     }
 
     for d in &r.domain {
         if let Some(name) = geo_prefix_value(d, "geosite") {
-            append_geosite_matchers(&mut cr, geo_db, &name)?;
+            append_geosite_rules(&mut b, geo_db, &name);
             continue;
         }
         if let Some(name) = geo_prefix_value(d, "geoip") {
-            append_geoip_cidrs(&mut cr, geo_db, &name);
+            append_geoip_cidrs(&mut b, geo_db, &name);
             continue;
         }
-        let m = parse_domain_matcher(d)
+        add_inline_domain_spec(&mut b, d)
             .map_err(|e| RuleError::Invalid(format!("domain {d:?}: {e}")))?;
-        cr.domains.push(m);
     }
 
     for c in &r.ip {
         if let Some(name) = geo_prefix_value(c, "geoip") {
-            append_geoip_cidrs(&mut cr, geo_db, &name);
+            append_geoip_cidrs(&mut b, geo_db, &name);
             continue;
         }
         let p = parse_cidr(c).map_err(|e| RuleError::Invalid(format!("ip {c:?}: {e}")))?;
-        cr.cidrs.push(p);
+        b.raw_cidrs.push(p);
     }
 
     for c in &r.source {
         let p = parse_cidr(c).map_err(|e| RuleError::Invalid(format!("source {c:?}: {e}")))?;
-        cr.src_cidrs.push(p);
+        b.raw_src_cidrs.push(p);
     }
 
     if !r.port.is_empty() {
-        cr.port_ranges = parse_port_spec(&r.port)
+        port_ranges = parse_port_spec(&r.port)
             .map_err(|e| RuleError::Invalid(format!("port {:?}: {e}", r.port)))?;
     }
 
     if !r.network.is_empty() {
         let nw = r.network.trim().to_ascii_lowercase();
         match nw.as_str() {
-            "tcp" | "udp" | "tcp,udp" | "udp,tcp" => cr.network = nw,
+            "tcp" | "udp" | "tcp,udp" | "udp,tcp" => network = nw,
             _ => {
                 return Err(RuleError::Invalid(format!(
                     "network {:?}: must be tcp|udp|tcp,udp",
@@ -215,16 +352,163 @@ fn compile_rule(r: &Rule, geo_db: Option<&GeoDB>) -> Result<CompiledRule, RuleEr
     }
 
     for tag in &r.inbound_tag {
-        cr.inbound_tags.insert(tag.clone());
+        inbound_tags.insert(tag.clone());
     }
     for user in &r.user {
-        cr.users.insert(user.clone());
+        users.insert(user.clone());
     }
 
-    Ok(cr)
+    let (regex_sets, fallback_regexes) = compile_regex_patterns(&b.regex_patterns);
+    let (v4_cidrs, v6_cidrs) = merge_cidrs(&b.raw_cidrs);
+    let (src_v4_cidrs, src_v6_cidrs) = merge_cidrs(&b.raw_src_cidrs);
+
+    let has_domain_rules = b.has_reserved_never_domain
+        || !b.full_domains.is_empty()
+        || !b.suffix_domains.is_empty()
+        || !b.keywords.is_empty()
+        || !regex_sets.is_empty()
+        || !fallback_regexes.is_empty();
+    let has_ip_rules = !v4_cidrs.is_empty() || !v6_cidrs.is_empty();
+    let has_src_ip_rules = !src_v4_cidrs.is_empty() || !src_v6_cidrs.is_empty();
+
+    b.full_domains.shrink_to_fit();
+    b.suffix_domains.shrink_to_fit();
+    b.keywords.shrink_to_fit();
+
+    Ok(CompiledRule {
+        tag: r.outbound.clone(),
+        full_domains: b.full_domains,
+        suffix_domains: b.suffix_domains,
+        keywords: b.keywords,
+        regex_sets,
+        fallback_regexes,
+        has_domain_rules,
+        v4_cidrs,
+        v6_cidrs,
+        has_ip_rules,
+        src_v4_cidrs,
+        src_v6_cidrs,
+        has_src_ip_rules,
+        port_ranges,
+        network,
+        inbound_tags,
+        users,
+    })
 }
 
-fn append_geoip_cidrs(cr: &mut CompiledRule, geo_db: Option<&GeoDB>, name: &str) {
+fn compile_regex_patterns(patterns: &[String]) -> (Vec<RegexSet>, Vec<Regex>) {
+    if patterns.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    if let Ok(rs) = RegexSetBuilder::new(patterns)
+        .case_insensitive(true)
+        .size_limit(REGEX_SIZE_LIMIT)
+        .dfa_size_limit(REGEX_DFA_SIZE_LIMIT)
+        .build()
+    {
+        return (vec![rs], Vec::new());
+    }
+
+    // Fallback: filter out any invalid individual patterns and batch valid ones
+    // into bounded RegexSet chunks (falling back to individual Regexes if needed).
+    let mut valid_patterns = Vec::with_capacity(patterns.len());
+    for pat in patterns {
+        match RegexBuilder::new(pat)
+            .case_insensitive(true)
+            .size_limit(REGEX_SIZE_LIMIT)
+            .dfa_size_limit(REGEX_DFA_SIZE_LIMIT)
+            .build()
+        {
+            Ok(_) => valid_patterns.push(pat.as_str()),
+            Err(err) => {
+                warn!("routing: skipping invalid geosite regex {pat:?}: {err}");
+            }
+        }
+    }
+    if valid_patterns.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    if let Ok(rs) = RegexSetBuilder::new(&valid_patterns)
+        .case_insensitive(true)
+        .size_limit(REGEX_SIZE_LIMIT)
+        .dfa_size_limit(REGEX_DFA_SIZE_LIMIT)
+        .build()
+    {
+        return (vec![rs], Vec::new());
+    }
+
+    // Size limit exceeded when combined: split into smaller RegexSet chunks.
+    let mut sets = Vec::new();
+    let mut singles = Vec::new();
+    for chunk in valid_patterns.chunks(64) {
+        if let Ok(rs) = RegexSetBuilder::new(chunk)
+            .case_insensitive(true)
+            .size_limit(REGEX_SIZE_LIMIT)
+            .dfa_size_limit(REGEX_DFA_SIZE_LIMIT)
+            .build()
+        {
+            sets.push(rs);
+        } else {
+            for pat in chunk {
+                if let Ok(re) = RegexBuilder::new(pat)
+                    .case_insensitive(true)
+                    .size_limit(REGEX_SIZE_LIMIT)
+                    .dfa_size_limit(REGEX_DFA_SIZE_LIMIT)
+                    .build()
+                {
+                    singles.push(re);
+                }
+            }
+        }
+    }
+    (sets, singles)
+}
+
+fn add_inline_domain_spec(b: &mut RuleBuilder, raw: &str) -> Result<(), RuleError> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err(RuleError::Invalid("empty domain pattern".into()));
+    }
+    if let Some((typ, val)) = s.split_once(':') {
+        if !typ.is_empty() {
+            let trimmed_val = val.trim();
+            match typ.to_ascii_lowercase().as_str() {
+                "domain" => {
+                    b.push_suffix(trimmed_val.to_ascii_lowercase());
+                    return Ok(());
+                }
+                "full" => {
+                    b.push_full(trimmed_val.to_ascii_lowercase());
+                    return Ok(());
+                }
+                "keyword" => {
+                    b.push_keyword(trimmed_val.to_ascii_lowercase());
+                    return Ok(());
+                }
+                "regexp" | "regex" => {
+                    // Validate explicit inline regexes immediately without lowercasing.
+                    RegexBuilder::new(trimmed_val)
+                        .case_insensitive(true)
+                        .size_limit(REGEX_SIZE_LIMIT)
+                        .dfa_size_limit(REGEX_DFA_SIZE_LIMIT)
+                        .build()
+                        .map_err(|e| RuleError::Invalid(format!("regex compile: {e}")))?;
+                    b.push_regex_pattern(trimmed_val.to_string());
+                    return Ok(());
+                }
+                "geosite" | "geoip" => {
+                    b.has_reserved_never_domain = true;
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+    }
+    b.push_suffix(s.to_ascii_lowercase());
+    Ok(())
+}
+
+fn append_geoip_cidrs(b: &mut RuleBuilder, geo_db: Option<&GeoDB>, name: &str) {
     let cidrs = geoip_cidrs_opt(geo_db, name);
     if cidrs.is_empty() {
         warn!(
@@ -233,19 +517,15 @@ fn append_geoip_cidrs(cr: &mut CompiledRule, geo_db: Option<&GeoDB>, name: &str)
         );
         return;
     }
-    cr.cidrs.extend(cidrs);
+    b.raw_cidrs.extend(cidrs);
 }
 
-fn append_geosite_matchers(
-    cr: &mut CompiledRule,
-    geo_db: Option<&GeoDB>,
-    name: &str,
-) -> Result<(), RuleError> {
-    let maybe = geosite_matchers_for(geo_db, name)
-        .map_err(|e| RuleError::Invalid(format!("geosite {:?}: {e}", normalize_geo_name(name))))?;
-    match maybe {
-        Some(matchers) if !matchers.is_empty() => {
-            cr.domains.extend(matchers);
+fn append_geosite_rules(b: &mut RuleBuilder, geo_db: Option<&GeoDB>, name: &str) {
+    match geosite_rules_for(geo_db, name) {
+        Some(rules) if !rules.is_empty() => {
+            for rule in &rules {
+                b.push_domain_rule(rule);
+            }
         }
         _ => {
             warn!(
@@ -254,7 +534,108 @@ fn append_geosite_matchers(
             );
         }
     }
-    Ok(())
+}
+
+fn matches_suffix_set(suffixes: &HashSet<String>, host: &str) -> bool {
+    if suffixes.contains(host) {
+        return true;
+    }
+    let bytes = host.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'.' && i + 1 < bytes.len() && suffixes.contains(&host[i + 1..]) {
+            return true;
+        }
+    }
+    false
+}
+
+type MergedCidrRanges = (Vec<(u32, u32)>, Vec<(u128, u128)>);
+
+fn merge_cidrs(cidrs: &[IpNet]) -> MergedCidrRanges {
+    let mut v4: Vec<(u32, u32)> = Vec::new();
+    let mut v6: Vec<(u128, u128)> = Vec::new();
+    for net in cidrs {
+        match net {
+            IpNet::V4(n) => {
+                let t = n.trunc();
+                v4.push((u32::from(t.network()), u32::from(t.broadcast())));
+            }
+            IpNet::V6(n) => {
+                let t = n.trunc();
+                if let (Some(lo), Some(hi)) = (t.network().to_ipv4_mapped(), t.broadcast().to_ipv4_mapped()) {
+                    v4.push((u32::from(lo), u32::from(hi)));
+                } else {
+                    v6.push((u128::from(t.network()), u128::from(t.broadcast())));
+                }
+            }
+        }
+    }
+    let merged_v4 = merge_u32_ranges(v4);
+    let merged_v6 = merge_u128_ranges(v6);
+    (merged_v4, merged_v6)
+}
+
+fn merge_u32_ranges(mut ranges: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    if ranges.len() <= 1 {
+        return ranges;
+    }
+    ranges.sort_unstable_by_key(|&(start, end)| (start, end));
+    let mut out: Vec<(u32, u32)> = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        if let Some(last) = out.last_mut() {
+            if start <= last.1.saturating_add(1) {
+                if end > last.1 {
+                    last.1 = end;
+                }
+                continue;
+            }
+        }
+        out.push((start, end));
+    }
+    out.shrink_to_fit();
+    out
+}
+
+fn merge_u128_ranges(mut ranges: Vec<(u128, u128)>) -> Vec<(u128, u128)> {
+    if ranges.len() <= 1 {
+        return ranges;
+    }
+    ranges.sort_unstable_by_key(|&(start, end)| (start, end));
+    let mut out: Vec<(u128, u128)> = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        if let Some(last) = out.last_mut() {
+            if start <= last.1.saturating_add(1) {
+                if end > last.1 {
+                    last.1 = end;
+                }
+                continue;
+            }
+        }
+        out.push((start, end));
+    }
+    out.shrink_to_fit();
+    out
+}
+
+fn ranges_contain_ip(v4: &[(u32, u32)], v6: &[(u128, u128)], ip: IpAddr) -> bool {
+    match unmap_ip(ip) {
+        IpAddr::V4(addr) => {
+            if v4.is_empty() {
+                return false;
+            }
+            let n = u32::from(addr);
+            let idx = v4.partition_point(|&(start, _)| start <= n);
+            idx > 0 && n <= v4[idx - 1].1
+        }
+        IpAddr::V6(addr) => {
+            if v6.is_empty() {
+                return false;
+            }
+            let n = u128::from(addr);
+            let idx = v6.partition_point(|&(start, _)| start <= n);
+            idx > 0 && n <= v6[idx - 1].1
+        }
+    }
 }
 
 fn geo_prefix_value(s: &str, prefix: &str) -> Option<String> {
@@ -271,6 +652,9 @@ fn geo_prefix_value(s: &str, prefix: &str) -> Option<String> {
 }
 
 /// Parse `"type:value"` or bare pattern (treated as suffix match matching Go).
+///
+/// Preserves regex case (`\D`, `\S`, `\W`, `\A`, `\Z`) and compiles with
+/// case-insensitive matching via `RegexBuilder`.
 pub fn parse_domain_matcher(raw: &str) -> Result<DomainMatcher, RuleError> {
     let s = raw.trim();
     if s.is_empty() {
@@ -278,13 +662,17 @@ pub fn parse_domain_matcher(raw: &str) -> Result<DomainMatcher, RuleError> {
     }
     if let Some((typ, val)) = s.split_once(':') {
         if !typ.is_empty() {
-            let val = val.trim().to_ascii_lowercase();
+            let trimmed_val = val.trim();
             match typ.to_ascii_lowercase().as_str() {
-                "domain" => return Ok(DomainMatcher::Suffix(val)),
-                "full" => return Ok(DomainMatcher::Full(val)),
-                "keyword" => return Ok(DomainMatcher::Keyword(val)),
+                "domain" => return Ok(DomainMatcher::Suffix(trimmed_val.to_ascii_lowercase())),
+                "full" => return Ok(DomainMatcher::Full(trimmed_val.to_ascii_lowercase())),
+                "keyword" => return Ok(DomainMatcher::Keyword(trimmed_val.to_ascii_lowercase())),
                 "regexp" | "regex" => {
-                    let re = Regex::new(&val)
+                    let re = RegexBuilder::new(trimmed_val)
+                        .case_insensitive(true)
+                        .size_limit(REGEX_SIZE_LIMIT)
+                        .dfa_size_limit(REGEX_DFA_SIZE_LIMIT)
+                        .build()
                         .map_err(|e| RuleError::Invalid(format!("regex compile: {e}")))?;
                     return Ok(DomainMatcher::Regex(re));
                 }
@@ -327,11 +715,6 @@ fn unmap_ip(ip: IpAddr) -> IpAddr {
             .map(IpAddr::V4)
             .unwrap_or(IpAddr::V6(v6)),
     }
-}
-
-fn cidrs_contain(cidrs: &[IpNet], ip: IpAddr) -> bool {
-    let ip = unmap_ip(ip);
-    cidrs.iter().any(|net| net.contains(&ip))
 }
 
 fn network_matches(spec: &str, nw: &str) -> bool {

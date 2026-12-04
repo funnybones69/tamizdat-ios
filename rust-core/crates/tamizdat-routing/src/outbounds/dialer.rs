@@ -222,10 +222,15 @@ impl OutboundDialer for DirectDialer {
     }
 
     async fn dial_udp(&self, target: &str) -> io::Result<Box<dyn AsyncPacketConn>> {
-        let target_is_v6 = target
-            .parse::<SocketAddr>()
-            .map(|sa| sa.is_ipv6())
-            .unwrap_or(false);
+        let target_is_v6 = match target.parse::<SocketAddr>() {
+            Ok(sa) => sa.is_ipv6(),
+            Err(_) => tokio::net::lookup_host(target)
+                .await
+                .ok()
+                .and_then(|mut iter| iter.next())
+                .map(|sa| sa.is_ipv6())
+                .unwrap_or(false),
+        };
         let domain = if target_is_v6 {
             Domain::IPV6
         } else {

@@ -12,12 +12,19 @@
 //! * Reserved in-tunnel interceptors (e.g. `vks-creds.tamizdat.invalid:80`).
 
 use std::fmt;
+use std::io;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 pub use tamizdat_core::protocol::{
     CONFIG_AUTHORITY, MAX_SAFE_UDP_PAYLOAD, MAX_UDP_DATAGRAM, PROTOCOL_CONFIG, PROTOCOL_HEADER,
     PROTOCOL_TCP, PROTOCOL_UDP, VKS_CREDS_AUTHORITY,
 };
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 pub mod client;
 pub mod server;
@@ -32,6 +39,12 @@ pub const INITIAL_CONN_WINDOW_SIZE: u32 = 16 << 20;
 pub const INITIAL_STREAM_WINDOW_SIZE: u32 = 4 << 20;
 /// Maximum HTTP/2 DATA frame payload size (1 MiB, Go OPT-1).
 pub const MAX_FRAME_SIZE: u32 = 1 << 20;
+/// Default read-idle interval before issuing an HTTP/2 PING keepalive (matches Go `h2transport.go`).
+pub const DEFAULT_READ_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+/// Default maximum wait for an HTTP/2 PONG reply before declaring the connection dead.
+pub const DEFAULT_PING_TIMEOUT: Duration = Duration::from_secs(30);
+/// Default grace timeout when waiting for in-flight server stream tasks on connection close.
+pub const DEFAULT_SERVER_SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum H2TunnelError {
@@ -47,10 +60,163 @@ pub enum H2TunnelError {
     ConnectRejected(u16),
     #[error("HTTP/2 stream closed before CONNECT completed")]
     StreamClosed,
+    #[error("HTTP/2 connection received GOAWAY: {0}")]
+    GoAway(String),
+    #[error("HTTP/2 connection closed: {0}")]
+    ConnectionClosed(String),
     #[error("HTTP/2 stream error: {0}")]
     Stream(String),
     #[error("HTTP status {0}")]
     HttpStatus(u16),
+}
+
+impl H2TunnelError {
+    /// Returns `true` if this error indicates the underlying HTTP/2 connection
+    /// can no longer accept new streams (GOAWAY, transport I/O death, stream ID
+    /// overflow, ping timeout, or closed driver).
+    pub fn is_outer_dead(&self) -> bool {
+        match self {
+            Self::StreamClosed | Self::GoAway(_) | Self::ConnectionClosed(_) => true,
+            Self::Stream(msg) => is_outer_dead_message(msg),
+            _ => false,
+        }
+    }
+
+    /// Returns `true` if this error represents an HTTP/2 GOAWAY frame.
+    pub fn is_go_away(&self) -> bool {
+        matches!(self, Self::GoAway(_))
+    }
+}
+
+/// Classify a structured `h2::Error` into an [`H2TunnelError`], preserving
+/// connection-level death (`GOAWAY`, underlying I/O failure, protocol/library
+/// connection errors, stream-ID overflow) distinct from single-stream resets.
+pub fn map_h2_error(err: h2::Error) -> H2TunnelError {
+    if err.is_go_away() {
+        return H2TunnelError::GoAway(err.to_string());
+    }
+    if let Some(io_err) = err.get_io() {
+        let _ = io_err.kind();
+        return H2TunnelError::ConnectionClosed(err.to_string());
+    }
+    if err.is_reset() {
+        return H2TunnelError::Stream(err.to_string());
+    }
+    let msg = err.to_string();
+    if err.is_library() || is_outer_dead_message(&msg) {
+        return H2TunnelError::ConnectionClosed(msg);
+    }
+    H2TunnelError::Stream(msg)
+}
+
+/// Substring classifier for `h2 0.4` / `std::io::Error` connection-death messages.
+pub fn is_outer_dead_message(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("connection error")
+        || lower.contains("unexpected end of file")
+        || lower.contains("timed out")
+        || lower.contains("connection aborted")
+        || lower.contains("stream id overflowed")
+        || lower.contains("goaway")
+        || lower.contains("closed")
+        || lower.contains("eof")
+        || lower.contains("broken pipe")
+        || lower.contains("connection reset")
+}
+
+/// Transparent `AsyncRead + AsyncWrite` wrapper recording monotonic read
+/// activity timestamps for read-idle HTTP/2 PING keepalive loops.
+pub(crate) struct ActivityTrackIo<T> {
+    inner: T,
+    epoch: Instant,
+    last_read_ms: Arc<AtomicU64>,
+}
+
+impl<T> ActivityTrackIo<T> {
+    pub(crate) fn new(inner: T) -> (Self, Instant, Arc<AtomicU64>) {
+        let epoch = Instant::now();
+        let last_read_ms = Arc::new(AtomicU64::new(0));
+        let tracker = Self {
+            inner,
+            epoch,
+            last_read_ms: Arc::clone(&last_read_ms),
+        };
+        (tracker, epoch, last_read_ms)
+    }
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for ActivityTrackIo<T> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        let poll = Pin::new(&mut this.inner).poll_read(cx, buf);
+        if matches!(poll, Poll::Ready(Ok(()))) && buf.filled().len() > before {
+            let ms = Instant::now()
+                .saturating_duration_since(this.epoch)
+                .as_millis() as u64;
+            this.last_read_ms.store(ms, Ordering::Relaxed);
+        }
+        poll
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for ActivityTrackIo<T> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+/// Shared read-idle HTTP/2 PING/PONG keepalive loop. Resolves only when a PING
+/// fails or times out (indicating a dead peer/half-open socket).
+pub(crate) async fn run_read_idle_keepalive(
+    mut ping_pong: h2::PingPong,
+    epoch: Instant,
+    last_read_ms: Arc<AtomicU64>,
+    read_idle_timeout: Duration,
+    ping_timeout: Duration,
+) {
+    let idle_ms = read_idle_timeout.as_millis().max(1) as u64;
+    let effective_ping_timeout = if ping_timeout.is_zero() {
+        DEFAULT_PING_TIMEOUT
+    } else {
+        ping_timeout
+    };
+
+    loop {
+        let now_ms = Instant::now().saturating_duration_since(epoch).as_millis() as u64;
+        let last_ms = last_read_ms.load(Ordering::Relaxed);
+        let elapsed_ms = now_ms.saturating_sub(last_ms);
+        if elapsed_ms < idle_ms {
+            let wait_ms = (idle_ms - elapsed_ms).max(1);
+            tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+            continue;
+        }
+
+        match tokio::time::timeout(effective_ping_timeout, ping_pong.ping(h2::Ping::opaque())).await
+        {
+            Ok(Ok(_pong)) => {
+                let ack_ms = Instant::now().saturating_duration_since(epoch).as_millis() as u64;
+                last_read_ms.store(ack_ms, Ordering::Relaxed);
+            }
+            Ok(Err(_)) | Err(_) => return,
+        }
+    }
 }
 
 /// Request metadata shared by TCP and UDP CONNECT streams.

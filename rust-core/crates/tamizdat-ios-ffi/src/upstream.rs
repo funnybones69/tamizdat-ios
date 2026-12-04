@@ -5,10 +5,10 @@ use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicI64, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use parking_lot::Mutex;
@@ -19,6 +19,7 @@ use tamizdat_tun::tunengine::{FlowRequest, RequestProxyClient};
 use tamizdat_vks::client::ClientConfig as VksClientConfig;
 use tamizdat_vks::ladder::parse_specs;
 use tamizdat_vks::nativeconn::{native_dial_ladder, shutdown_native_sessions};
+use tamizdat_vks::VksConfig;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::watch;
 
@@ -360,6 +361,12 @@ impl SwitchableUpstream {
         cfg.pool_variant = parsed.pool_variant.clone();
         cfg.strict_single_h2 = cfg.pool_variant == "v1";
         cfg.disable_rtt_probe = parsed.upstream_mode != UpstreamMode::Main;
+        if parsed.upstream_mode == UpstreamMode::Vks {
+            // Parked H2 client must not poll a blocked H2 server or run background
+            // top-up while whitelist VKS Telemost mode is active.
+            cfg.bundle_enabled = false;
+            cfg.enable_background_tasks = false;
+        }
         if let Some(fp) = &parsed.fingerprint_override {
             cfg.fingerprint = fp.clone();
         } else if cfg.fingerprint.trim().is_empty() || cfg.fingerprint.eq_ignore_ascii_case("mix") {
@@ -417,26 +424,50 @@ impl SwitchableUpstream {
         let mut short_id = [0u8; 8];
         short_id.copy_from_slice(&sid_bytes);
 
-        let ladder: Vec<VksClientConfig> = cfgs
-            .iter()
-            .cloned()
-            .map(|c| VksClientConfig {
-                config: c,
-                short_id_hex: short_id_hex.trim().to_string(),
-                wake_dns_server: wake_dns.trim().to_string(),
-                wake_zone: wake_zone.trim().to_string(),
-                ..Default::default()
-            })
-            .collect();
+        let ladder = build_vks_ladder(&cfgs, short_id_hex, wake_dns, wake_zone);
 
         let ladder_arc = Arc::new(ladder);
+        let first_ok_logged = Arc::new(AtomicBool::new(false));
+        let last_err_log_nanos = Arc::new(AtomicI64::new(0));
+        let dial_attempt = Arc::new(AtomicU64::new(0));
         let raw_dialer: tamizdat_client::RawDialHook = Arc::new(move |_addr: String| {
             let l = Arc::clone(&ladder_arc);
+            let ok_logged = Arc::clone(&first_ok_logged);
+            let err_log_ns = Arc::clone(&last_err_log_nanos);
+            let attempt_no = dial_attempt.fetch_add(1, Ordering::Relaxed) + 1;
             Box::pin(async move {
-                let conn = native_dial_ladder(&l)
-                    .await
-                    .map_err(|e| io::Error::other(e.to_string()))?;
-                Ok(Box::new(conn) as Box<dyn AsyncStream>)
+                let should_log_start = attempt_no == 1 || !ok_logged.load(Ordering::Acquire);
+                if should_log_start {
+                    append_log(&format!(
+                        "info: [vks-native] native_dial_ladder start (attempt={attempt_no})"
+                    ));
+                }
+                let started = Instant::now();
+                match native_dial_ladder(&l).await {
+                    Ok(conn) => {
+                        if !ok_logged.swap(true, Ordering::AcqRel) {
+                            append_log(&format!(
+                                "info: [vks-native] native_dial_ladder connected ({}ms)",
+                                started.elapsed().as_millis()
+                            ));
+                        }
+                        Ok(Box::new(conn) as Box<dyn AsyncStream>)
+                    }
+                    Err(e) => {
+                        ok_logged.store(false, Ordering::Release);
+                        let now_ns = now_unix_nanos();
+                        let prev_ns = err_log_ns.load(Ordering::Relaxed);
+                        let min_gap_ns = Duration::from_secs(2).as_nanos() as i64;
+                        if prev_ns == 0 || now_ns.saturating_sub(prev_ns) >= min_gap_ns {
+                            err_log_ns.store(now_ns, Ordering::Relaxed);
+                            append_log(&format!(
+                                "warn: [vks-native] native_dial_ladder failed ({}ms): {e}",
+                                started.elapsed().as_millis()
+                            ));
+                        }
+                        Err(io::Error::other(e.to_string()))
+                    }
+                }
             })
         });
 
@@ -597,6 +628,32 @@ impl RequestProxyClient for SwitchableUpstream {
     }
 }
 
+pub(crate) fn build_vks_ladder(
+    cfgs: &[VksConfig],
+    short_id_hex: &str,
+    wake_dns: &str,
+    wake_zone: &str,
+) -> Vec<VksClientConfig> {
+    let wake_dns_trimmed = wake_dns.trim();
+    let wake_zone_trimmed = wake_zone.trim();
+    let short_id_trimmed = short_id_hex.trim();
+    cfgs.iter()
+        .cloned()
+        .map(|mut c| {
+            if !wake_dns_trimmed.is_empty() {
+                c.dns_server = wake_dns_trimmed.to_string();
+            }
+            VksClientConfig {
+                config: c,
+                short_id_hex: short_id_trimmed.to_string(),
+                wake_dns_server: wake_dns_trimmed.to_string(),
+                wake_zone: wake_zone_trimmed.to_string(),
+                ..Default::default()
+            }
+        })
+        .collect()
+}
+
 fn now_unix_nanos() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -635,5 +692,38 @@ mod tests {
         drop(tracked);
         assert_eq!(reg.active_tcp(), 0);
         closer.await.unwrap();
+    }
+
+    #[test]
+    fn vks_ladder_inherits_dns_server_from_wake_dns() {
+        let c1 = VksConfig {
+            provider: "yandex".to_string(),
+            room_url: "https://telemost.yandex.ru/j/12345".to_string(),
+            ..Default::default()
+        };
+        let c2 = VksConfig {
+            provider: "yandex".to_string(),
+            dns_server: "1.1.1.1:53".to_string(),
+            ..Default::default()
+        };
+
+        let ladder = build_vks_ladder(
+            &[c1.clone(), c2.clone()],
+            " 0123456789abcdef ",
+            " 77.88.8.8:53 ",
+            " wake.example.org ",
+        );
+        assert_eq!(ladder.len(), 2);
+        for item in &ladder {
+            assert_eq!(item.config.dns_server, "77.88.8.8:53");
+            assert_eq!(item.wake_dns_server, "77.88.8.8:53");
+            assert_eq!(item.wake_zone, "wake.example.org");
+            assert_eq!(item.short_id_hex, "0123456789abcdef");
+        }
+
+        // Blank wake_dns leaves any pre-configured dns_server untouched.
+        let ladder_blank = build_vks_ladder(&[c1, c2], "0123456789abcdef", "   ", "");
+        assert_eq!(ladder_blank[0].config.dns_server, "");
+        assert_eq!(ladder_blank[1].config.dns_server, "1.1.1.1:53");
     }
 }

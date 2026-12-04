@@ -43,6 +43,7 @@ final class WhitelistDetector {
     private let pathProvider: () -> Network.NWPath?
 
     private let queue = DispatchQueue(label: "com.anarki.samizdat-test.detector", qos: .utility)
+    private let probeQueue = DispatchQueue(label: "com.anarki.samizdat-test.detector.probe", qos: .utility)
     private var timer: DispatchSourceTimer?
 
     // Target-list display strings (re-read on applyConfig).
@@ -58,6 +59,8 @@ final class WhitelistDetector {
     private var lastPathFingerprint: String?
     private var stopped = false
     private var probeGeneration = 0
+    private var probeInFlight = false
+    private var pendingImmediateReprobe = false
 
     init(log: @escaping (String) -> Void,
          switchEndpoint: @escaping (EndpointMode) -> Void,
@@ -94,6 +97,7 @@ final class WhitelistDetector {
             // Implicit strong self capture (no [weak self]) — see comment above.
             self.stopped = true
             self.probeGeneration += 1
+            self.pendingImmediateReprobe = false
             self.timer?.cancel(); self.timer = nil
             // D59 FIX: do NOT reset WhitelistStatusStore.current here.
             // The last-known detection result should persist so the UI
@@ -198,6 +202,10 @@ final class WhitelistDetector {
             scheduleNextProbe(after: Self.steadyCadence)
             return
         }
+        if probeInFlight {
+            pendingImmediateReprobe = true
+            return
+        }
         let pathSelection = WhitelistProbeEngine.pathSelection(pathProvider())
         let iface = pathSelection.interfaceIndex
         let nwIface = pathSelection.interface
@@ -206,9 +214,11 @@ final class WhitelistDetector {
             log("info: detector probe uses NECP/default route (no unambiguous physical interface)")
         }
 
+        probeInFlight = true
+        pendingImmediateReprobe = false
         probeGeneration += 1
         let gen = probeGeneration
-        DispatchQueue.global(qos: .utility).async { [weak self] in
+        probeQueue.async { [weak self] in
             let result = WhitelistProbeEngine.run(
                 interfaceIndex: iface,
                 interface: nwIface,
@@ -216,12 +226,21 @@ final class WhitelistDetector {
             )
             self?.queue.async { [weak self] in
                 guard let self else { return }
-                guard !self.stopped, gen == self.probeGeneration else { return }
+                self.probeInFlight = false
+                guard !self.stopped else { return }
+                let wantsReprobe = self.pendingImmediateReprobe
+                self.pendingImmediateReprobe = false
+                guard gen == self.probeGeneration else {
+                    if wantsReprobe {
+                        self.scheduleNextProbe(after: 0)
+                    }
+                    return
+                }
                 for line in WhitelistProbeEngine.detailedLogLines(result) {
                     self.log("info: detector probe \(line)")
                 }
                 let next = self.decide(outcome: Self.outcome(from: result))
-                self.scheduleNextProbe(after: next)
+                self.scheduleNextProbe(after: wantsReprobe ? 0 : next)
             }
         }
     }

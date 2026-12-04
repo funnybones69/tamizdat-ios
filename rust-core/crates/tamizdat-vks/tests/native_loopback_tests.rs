@@ -461,3 +461,110 @@ async fn olc_full_socks5_tunnel_over_builtin_loopback() {
     cli_task.abort();
     clear_loopback_room(room);
 }
+
+#[tokio::test]
+async fn join_dc_session_connect_error_is_not_swallowed_or_cached() {
+    use async_trait::async_trait;
+    use tamizdat_vks::olc::engine::EngineSession;
+
+    struct FailingConnectEngine {
+        connect_attempts: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl EngineSession for FailingConnectEngine {
+        async fn connect(&self) -> anyhow::Result<()> {
+            self.connect_attempts.fetch_add(1, Ordering::SeqCst);
+            anyhow::bail!("simulated signaling failure")
+        }
+        fn send(&self, _data: &[u8]) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn close(&self) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn set_reconnect_callback(&self, _cb: Arc<dyn Fn() + Send + Sync>) {}
+        fn set_should_reconnect(&self, _f: Arc<dyn Fn() -> bool + Send + Sync>) {}
+        fn set_ended_callback(&self, _cb: Arc<dyn Fn(String) + Send + Sync>) {}
+        async fn watch_connection(&self) {}
+        fn can_send(&self) -> bool {
+            false
+        }
+        fn reconnect(&self, _reason: &str) {}
+    }
+
+    let _guard = native_test_lock().lock().await;
+    shutdown_native_sessions();
+
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let engine: Arc<dyn EngineSession> = Arc::new(FailingConnectEngine {
+        connect_attempts: Arc::clone(&attempts),
+    });
+
+    let cfg = ClientConfig {
+        config: VksConfig {
+            provider: "builtin".to_owned(),
+            room_url: "failing-connect-room".to_owned(),
+            transport: "datachannel".to_owned(),
+            engine_override: Some(engine),
+            ..Default::default()
+        },
+        short_id_hex: "0011223344556677".to_owned(),
+        ..Default::default()
+    };
+
+    // Must fail immediately (NOT burn 30s DISCOVERY_BUDGET) and must NOT cache dead session.
+    let err1 = match tokio::time::timeout(Duration::from_secs(2), native_dial(cfg.clone()))
+        .await
+        .expect("must fail fast, not hang 30s")
+    {
+        Err(e) => e,
+        Ok(_) => panic!("connect failure must propagate"),
+    };
+    assert!(
+        err1.to_string().contains("simulated signaling failure"),
+        "unexpected error: {err1}"
+    );
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+
+    // Second dial must invoke connect() again (proving failed session was never cached in DC_CACHE).
+    let err2 = match tokio::time::timeout(Duration::from_secs(2), native_dial(cfg))
+        .await
+        .expect("second attempt must also fail fast")
+    {
+        Err(e) => e,
+        Ok(_) => panic!("second connect failure must propagate"),
+    };
+    assert!(err2.to_string().contains("simulated signaling failure"));
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+
+    shutdown_native_sessions();
+}
+
+#[tokio::test]
+async fn dc_listener_close_before_accept_does_not_hang() {
+    let _guard = native_test_lock().lock().await;
+    let room = "dc-listener-close-before-accept";
+    clear_loopback_room(room);
+    let (_stop_tx, stop_rx) = watch::channel(false);
+    let listener = native_listen(
+        VksConfig {
+            provider: "builtin".to_owned(),
+            room_url: room.to_owned(),
+            transport: "datachannel".to_owned(),
+            ..Default::default()
+        },
+        None,
+        stop_rx,
+    )
+    .await
+    .expect("native_listen");
+
+    // Close BEFORE calling accept() — accept() must return UnexpectedEof immediately.
+    listener.close();
+    let res = tokio::time::timeout(Duration::from_secs(1), listener.accept())
+        .await
+        .expect("accept must not hang when closed before call");
+    assert!(res.is_err());
+    clear_loopback_room(room);
+}

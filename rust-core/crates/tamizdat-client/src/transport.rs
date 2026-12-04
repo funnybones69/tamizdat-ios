@@ -500,6 +500,8 @@ pub fn build_transport_dialer(cfg: TransportConfig) -> Result<Arc<TransportDiale
                 h2_cfg.primary_sni = "yandex.ru".into();
                 h2_cfg.server_name = "yandex.ru".into();
             }
+            h2_cfg.strict_single_h2 = true;
+            h2_cfg.rotation_overlap_allowance = 0;
             h2_cfg.min_transports = 1;
             h2_cfg.max_transports = 1;
             // Native VKS carrier already provides its own transport framing; avoid opening extra
@@ -546,8 +548,15 @@ pub fn build_transport_dialer(cfg: TransportConfig) -> Result<Arc<TransportDiale
 /// `tamizdat-server` and `tamizdat-tun`.
 pub fn tamizdat_client_factory() -> ClientFactory {
     Arc::new(|parsed| {
-        let cfg = ClientConfig::from_parsed_url(&parsed)
+        let mut cfg = ClientConfig::from_parsed_url(&parsed)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+        // Inter-server chained outbounds must not spam config/1 fetches or synthetic cover
+        // streams, while retaining DPI fragmentation settings.
+        cfg.disable_default_security = true;
+        cfg.tcp_fragmentation = true;
+        cfg.record_fragmentation = true;
+        cfg.bundle_enabled = false;
+        cfg.cover_traffic_enabled = false;
         let client = Client::new(cfg).map_err(|e| io::Error::other(e.to_string()))?;
         Ok(client as Arc<dyn TamizdatClient>)
     })

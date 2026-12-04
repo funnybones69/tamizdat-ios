@@ -409,3 +409,115 @@ async fn direct_dialer_udp_bind_ip_respects_address_family_without_double_bind()
         assert!(v6_pkt.local_addr().unwrap().is_ipv6());
     }
 }
+
+#[tokio::test]
+async fn registry_reload_reuses_unchanged_balancer_preserving_rr_and_cooldown() {
+    let conn = Connection::open_in_memory().unwrap();
+    ensure_schema(&conn).unwrap();
+
+    let pubhex = "11".repeat(32);
+    let uri_a = format!("tamizdat://127.0.0.1:443/?sni=ok.ru&pubkey={pubhex}&shortid=1111111111111111");
+    let uri_b = format!("tamizdat://127.0.0.2:443/?sni=ok.ru&pubkey={pubhex}&shortid=2222222222222222");
+    let uri_extra = format!("tamizdat://127.0.0.3:443/?sni=ok.ru&pubkey={pubhex}&shortid=3333333333333333");
+
+    let hits_a = Arc::new(AtomicUsize::new(0));
+    let hits_b = Arc::new(AtomicUsize::new(0));
+    let ha = Arc::clone(&hits_a);
+    let hb = Arc::clone(&hits_b);
+
+    let factory: tamizdat_routing::ClientFactory = Arc::new(move |cfg| {
+        let is_a = cfg.server_addr.starts_with("127.0.0.1:");
+        let counter = if is_a { Arc::clone(&ha) } else { Arc::clone(&hb) };
+        Ok(Arc::new(CountingDialClient {
+            dials: counter,
+            fail_first: is_a,
+            failed_once: AtomicBool::new(false),
+        }))
+    });
+
+    conn.execute(
+        "INSERT INTO outbounds(tag, kind, uri, created_at, updated_at) VALUES('mem-a', 'tamizdat', ?1, 1, 1)",
+        [&uri_a],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO outbounds(tag, kind, uri, created_at, updated_at) VALUES('mem-b', 'tamizdat', ?1, 1, 1)",
+        [&uri_b],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO outbounds(tag, kind, uri, created_at, updated_at) VALUES('bal-alive', 'balancer', '{\"mode\":\"alive\",\"outbounds\":[\"mem-a\",\"mem-b\"]}', 1, 1)",
+        [],
+    )
+    .unwrap();
+
+    let reg = Registry::new(Some(factory));
+    reg.reload(&conn).unwrap();
+
+    // First dial: mem-a fails once -> enters 30s cooldown, failover succeeds on mem-b.
+    let (lease1, _) = reg.resolve("bal-alive");
+    let _ = lease1.dial_tcp("example.com:443").await.unwrap();
+    assert_eq!(hits_a.load(Ordering::Relaxed), 1);
+    assert_eq!(hits_b.load(Ordering::Relaxed), 1);
+    drop(lease1);
+
+    // Unrelated SIGHUP reload (add an unrelated outbound) MUST reuse `bal-alive`
+    // so mem-a remains in cooldown and next dial goes straight to mem-b.
+    conn.execute(
+        "INSERT INTO outbounds(tag, kind, uri, created_at, updated_at) VALUES('unrelated', 'tamizdat', ?1, 2, 2)",
+        [&uri_extra],
+    )
+    .unwrap();
+    reg.reload(&conn).unwrap();
+
+    let (lease2, _) = reg.resolve("bal-alive");
+    let _ = lease2.dial_tcp("example.com:443").await.unwrap();
+    assert_eq!(
+        hits_a.load(Ordering::Relaxed),
+        1,
+        "reused BalancerDialer must preserve mem-a cooldown across unrelated SIGHUP"
+    );
+    assert_eq!(hits_b.load(Ordering::Relaxed), 2);
+}
+
+struct CountingDialClient {
+    dials: Arc<AtomicUsize>,
+    fail_first: bool,
+    failed_once: AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl TamizdatClient for CountingDialClient {
+    async fn dial_tcp(&self, _addr: &str) -> io::Result<Box<dyn AsyncStream>> {
+        self.dials.fetch_add(1, Ordering::Relaxed);
+        if self.fail_first && !self.failed_once.swap(true, Ordering::AcqRel) {
+            return Err(io::Error::new(io::ErrorKind::ConnectionRefused, "primary down"));
+        }
+        let (a, _b) = tokio::io::duplex(64);
+        Ok(Box::new(a))
+    }
+
+    async fn dial_udp(&self, _addr: &str) -> io::Result<Box<dyn AsyncPacketConn>> {
+        Err(io::Error::other("unused"))
+    }
+}
+
+#[test]
+fn node_outbounds_ipv6_nat64_ssrf_guard() {
+    use std::net::IpAddr;
+    use tamizdat_routing::node::outbounds::is_unsafe_ip;
+
+    for blocked in [
+        "64:ff9b::10.0.0.1",
+        "64:ff9b:1::1",
+        "::ffff:0:10.0.0.1",
+        "::10.0.0.1",
+        "100::1",
+        "fec0::1",
+    ] {
+        let ip: IpAddr = blocked.parse().unwrap();
+        assert!(is_unsafe_ip(ip), "expected {blocked} to be blocked by SSRF guard");
+    }
+    let public: IpAddr = "2606:4700:4700::1111".parse().unwrap();
+    assert!(!is_unsafe_ip(public));
+}

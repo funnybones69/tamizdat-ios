@@ -117,6 +117,7 @@ pub struct Agent {
     pub(crate) candidate_types: Vec<CandidateType>,
     pub(crate) urls: Vec<Url>,
     pub(crate) network_types: Vec<NetworkType>,
+    pub(crate) dns_server: Option<String>,
 
     pub(crate) gather_candidate_cancel: Option<GatherCandidateCancelFn>,
 }
@@ -212,6 +213,7 @@ impl Agent {
             candidate_types,
             urls: config.urls.clone(),
             network_types: config.network_types.clone(),
+            dns_server: config.dns_server.clone(),
 
             gather_candidate_cancel: None, //TODO: add cancel
         };
@@ -470,6 +472,7 @@ impl Agent {
             gathering_state: Arc::clone(&self.gathering_state),
             chan_candidate_tx: Arc::clone(&self.internal.chan_candidate_tx),
             include_loopback: self.include_loopback,
+            dns_server: self.dns_server.clone(),
         };
         tokio::spawn(async move {
             Self::gather_candidates_internal(params).await;

@@ -17,6 +17,8 @@ struct ProviderLoginSheet: View {
 
     @State private var phase: Phase = .browsing
     @State private var uploadStarted = false
+    @State private var retryNonce = 0
+    @State private var uploadTask: Task<Void, Never>?
 
     enum Phase: Equatable {
         case browsing
@@ -29,6 +31,7 @@ struct ProviderLoginSheet: View {
             ZStack(alignment: .bottom) {
                 LoginWebView(
                     startURL: ProviderLogin.startURL,
+                    retryNonce: retryNonce,
                     isSessionReady: { ProviderLogin.isSessionReady($0) },
                     onSession: { cookies in handleSession(cookies) }
                 )
@@ -46,6 +49,10 @@ struct ProviderLoginSheet: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Chip(label: "Отмена") { dismiss() }
                 }
+            }
+            .onDisappear {
+                uploadTask?.cancel()
+                uploadTask = nil
             }
         }
     }
@@ -67,8 +74,11 @@ struct ProviderLoginSheet: View {
                     .foregroundStyle(theme.text)
                 Spacer(minLength: 8)
                 Chip(label: "Ещё раз") {
+                    uploadTask?.cancel()
+                    uploadTask = nil
                     uploadStarted = false
                     phase = .browsing
+                    retryNonce += 1
                 }
             case .browsing:
                 EmptyView()
@@ -85,11 +95,14 @@ struct ProviderLoginSheet: View {
         uploadStarted = true
         phase = .uploading
         let header = ProviderLogin.cookieHeader(cookies)
-        Task {
+        uploadTask?.cancel()
+        uploadTask = Task { @MainActor in
             let error = await VPNProfileStore.shared.uploadVKSCredentials(
                 provider: VKSPreferences.providerID,
                 cookieHeader: header
             )
+            guard !Task.isCancelled else { return }
+            uploadTask = nil
             if let error {
                 phase = .failed("Сервер не принял вход: \(error)")
             } else {
@@ -139,11 +152,16 @@ enum ProviderLogin {
 /// WKWebView on a non-persistent data store: nothing survives the sheet.
 private struct LoginWebView: UIViewRepresentable {
     let startURL: URL
+    let retryNonce: Int
     let isSessionReady: ([HTTPCookie]) -> Bool
     let onSession: ([HTTPCookie]) -> Void
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(isSessionReady: isSessionReady, onSession: onSession)
+        Coordinator(
+            initialRetryNonce: retryNonce,
+            isSessionReady: isSessionReady,
+            onSession: onSession
+        )
     }
 
     func makeUIView(context: Context) -> WKWebView {
@@ -157,7 +175,13 @@ private struct LoginWebView: UIViewRepresentable {
         return webView
     }
 
-    func updateUIView(_ webView: WKWebView, context: Context) {}
+    func updateUIView(_ webView: WKWebView, context: Context) {
+        context.coordinator.updateCallbacks(
+            isSessionReady: isSessionReady,
+            onSession: onSession
+        )
+        context.coordinator.retryIfNeeded(nonce: retryNonce)
+    }
 
     static func dismantleUIView(_ webView: WKWebView, coordinator: Coordinator) {
         coordinator.detach()
@@ -165,29 +189,58 @@ private struct LoginWebView: UIViewRepresentable {
     }
 
     final class Coordinator: NSObject, WKNavigationDelegate {
-        private let isSessionReady: ([HTTPCookie]) -> Bool
-        private let onSession: ([HTTPCookie]) -> Void
+        private var isSessionReady: ([HTTPCookie]) -> Bool
+        private var onSession: ([HTTPCookie]) -> Void
         private weak var webView: WKWebView?
         private var timer: Timer?
         private var delivered = false
+        private var lastRetryNonce: Int
 
-        init(isSessionReady: @escaping ([HTTPCookie]) -> Bool,
+        init(initialRetryNonce: Int,
+             isSessionReady: @escaping ([HTTPCookie]) -> Bool,
              onSession: @escaping ([HTTPCookie]) -> Void) {
+            self.lastRetryNonce = initialRetryNonce
             self.isSessionReady = isSessionReady
             self.onSession = onSession
         }
 
+        deinit {
+            timer?.invalidate()
+        }
+
         func attach(_ webView: WKWebView) {
             self.webView = webView
-            // Some logins finish via XHR without a navigation; poll as well.
-            timer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
-                self?.checkCookies()
-            }
+            startPolling()
         }
 
         func detach() {
             timer?.invalidate()
             timer = nil
+        }
+
+        func updateCallbacks(isSessionReady: @escaping ([HTTPCookie]) -> Bool,
+                             onSession: @escaping ([HTTPCookie]) -> Void) {
+            self.isSessionReady = isSessionReady
+            self.onSession = onSession
+        }
+
+        func retryIfNeeded(nonce: Int) {
+            guard nonce != lastRetryNonce else { return }
+            lastRetryNonce = nonce
+            delivered = false
+            startPolling()
+            // Re-read cookies immediately: if the user already completed login
+            // and only the server upload failed, re-trigger upload without
+            // forcing a second sign-in.
+            checkCookies()
+        }
+
+        private func startPolling() {
+            timer?.invalidate()
+            // Some logins finish via XHR without a navigation; poll as well.
+            timer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
+                self?.checkCookies()
+            }
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
@@ -197,10 +250,12 @@ private struct LoginWebView: UIViewRepresentable {
         private func checkCookies() {
             guard !delivered, let store = webView?.configuration.websiteDataStore.httpCookieStore else { return }
             store.getAllCookies { [weak self] cookies in
-                guard let self, !self.delivered, self.isSessionReady(cookies) else { return }
-                self.delivered = true
-                self.detach()
-                DispatchQueue.main.async { self.onSession(cookies) }
+                DispatchQueue.main.async {
+                    guard let self, !self.delivered, self.isSessionReady(cookies) else { return }
+                    self.delivered = true
+                    self.detach()
+                    self.onSession(cookies)
+                }
             }
         }
     }

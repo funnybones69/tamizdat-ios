@@ -20,7 +20,7 @@ use tamizdat_core::traits::{AsyncStream, InTunnelInterceptor};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::credstore::{valid_cred_provider, CredStore};
-use crate::telemost_rooms::{create_telemost_room, TelemostPool};
+use crate::telemost_rooms::{create_telemost_room, telemost_uid_from_cookie, TelemostPool};
 
 pub const CREDS_UPLOAD_AUTHORITY: &str = "vks-creds.tamizdat.invalid:80";
 pub const MAX_CREDS_UPLOAD_BYTES: usize = 16 * 1024;
@@ -149,68 +149,85 @@ impl CredsUploadHandler {
                     Ok(Ok(room_url)) => {
                         if let Some(pool) = &self.pool {
                             pool.add(&room_url);
-                            // Auto-replenish pool up to `target_pool_size` (capped at 5).
-                            let want = self.target_pool_size.min(DEFAULT_TARGET_POOL_SIZE);
-                            while pool.size() < want {
-                                match tokio::time::timeout(
-                                    Duration::from_secs(15),
-                                    create_telemost_room(
-                                        &cookie_header,
-                                        self.telemost_url_override.as_deref(),
-                                    ),
-                                )
-                                .await
-                                {
-                                    Ok(Ok(extra_url)) => {
-                                        let before = pool.size();
-                                        pool.add(&extra_url);
-                                        if pool.size() == before {
-                                            break;
-                                        }
-                                    }
-                                    Ok(Err(e)) => {
-                                        tracing::warn!(
-                                            "vks creds upload: pool replenish stopped at {}/{want}: {e}",
-                                            pool.size()
-                                        );
-                                        break;
-                                    }
-                                    Err(_) => {
-                                        tracing::warn!(
-                                            "vks creds upload: pool replenish timed out at {}/{want}",
-                                            pool.size()
-                                        );
-                                        break;
-                                    }
-                                }
-                            }
+                        }
+                        if let Err(e) = self.creds.replace(&provider, &cookie_header) {
+                            return Self::json_reply(false, &format!("store failed: {e}"));
                         }
                         tracing::info!(
                             "vks creds upload: telemost validated (room created, {} chars)",
                             room_url.len()
                         );
+                        // Replenish remaining pool rooms asynchronously so the upload HTTP 200
+                        // responds immediately instead of exceeding the client 30s timeout.
+                        if let Some(pool) = self.pool.clone() {
+                            let want = self.target_pool_size.min(DEFAULT_TARGET_POOL_SIZE);
+                            if pool.size() < want {
+                                let cookie_bg = cookie_header.clone();
+                                let url_bg = self.telemost_url_override.clone();
+                                tokio::spawn(async move {
+                                    while pool.size() < want {
+                                        match tokio::time::timeout(
+                                            Duration::from_secs(15),
+                                            create_telemost_room(&cookie_bg, url_bg.as_deref()),
+                                        )
+                                        .await
+                                        {
+                                            Ok(Ok(extra_url)) => {
+                                                let before = pool.size();
+                                                pool.add(&extra_url);
+                                                if pool.size() == before {
+                                                    break;
+                                                }
+                                            }
+                                            Ok(Err(e)) => {
+                                                tracing::warn!(
+                                                    "vks creds upload: pool replenish stopped at {}/{want}: {e}",
+                                                    pool.size()
+                                                );
+                                                break;
+                                            }
+                                            Err(_) => {
+                                                tracing::warn!(
+                                                    "vks creds upload: pool replenish timed out at {}/{want}",
+                                                    pool.size()
+                                                );
+                                                break;
+                                            }
+                                        }
+                                    }
+                                });
+                            }
+                        }
+                        Self::json_reply(true, "")
                     }
                     Ok(Err(e)) => {
                         tracing::warn!("vks creds upload: telemost validation failed: {e}");
-                        self.creds.set_login_required("telemost", true);
-                        return Self::json_reply(
+                        let has_existing_valid = telemost_uid_from_cookie(
+                            &self.creds.cookie_header("telemost"),
+                        )
+                        .is_some();
+                        if !has_existing_valid {
+                            self.creds.set_login_required("telemost", true);
+                        }
+                        Self::json_reply(
                             false,
                             &format!("telemost validation failed: {e}"),
-                        );
+                        )
                     }
                     Err(_) => {
-                        self.creds.set_login_required("telemost", true);
-                        return Self::json_reply(false, "telemost validation failed: timeout");
+                        let has_existing_valid = telemost_uid_from_cookie(
+                            &self.creds.cookie_header("telemost"),
+                        )
+                        .is_some();
+                        if !has_existing_valid {
+                            self.creds.set_login_required("telemost", true);
+                        }
+                        Self::json_reply(false, "telemost validation failed: timeout")
                     }
                 }
             }
-            _ => return Self::json_reply(false, "unsupported provider"),
+            _ => Self::json_reply(false, "unsupported provider"),
         }
-
-        if let Err(e) = self.creds.replace(&provider, &cookie_header) {
-            return Self::json_reply(false, &format!("store failed: {e}"));
-        }
-        Self::json_reply(true, "")
     }
 }
 

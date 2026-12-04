@@ -22,6 +22,13 @@ pub struct CandidateRelayConfig {
 impl CandidateRelayConfig {
     /// Creates a new relay candidate.
     pub fn new_candidate_relay(self) -> Result<CandidateBase> {
+        self.new_candidate_relay_with_loc_conn(None)
+    }
+
+    pub(crate) fn new_candidate_relay_with_loc_conn(
+        self,
+        relay_loc_conn: Option<Arc<dyn util::Conn + Send + Sync>>,
+    ) -> Result<CandidateBase> {
         let mut candidate_id = self.base_config.candidate_id;
         if candidate_id.is_empty() {
             candidate_id = generate_cand_id();
@@ -49,6 +56,7 @@ impl CandidateRelayConfig {
             }),
             conn: self.base_config.conn,
             relay_client: self.relay_client.clone(),
+            relay_loc_conn,
             ..CandidateBase::default()
         };
 
