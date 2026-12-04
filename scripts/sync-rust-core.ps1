@@ -94,8 +94,10 @@ Get-ChildItem -Path (Join-Path $SourceDir "crates") -Directory | Sort-Object Nam
     $CopiedCrates.Add($_.Name)
 }
 
-Write-Host "  [copy] vendor/rustls"
-Copy-TreeFiltered -From (Join-Path $SourceDir "vendor\rustls") -To (Join-Path $DestVendor "rustls")
+Get-ChildItem -Path (Join-Path $SourceDir "vendor") -Directory | Sort-Object Name | ForEach-Object {
+    Write-Host "  [copy] vendor/$($_.Name)"
+    Copy-TreeFiltered -From $_.FullName -To (Join-Path $DestVendor $_.Name)
+}
 
 # Copy root metadata files.
 foreach ($file in @("rust-toolchain.toml", "NOTICE.md")) {
