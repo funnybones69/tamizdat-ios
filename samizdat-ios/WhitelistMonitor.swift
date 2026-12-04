@@ -131,7 +131,11 @@ final class WhitelistMonitor: ObservableObject {
 
         let pathSelection = WhitelistProbeEngine.pathSelection(pathMonitor?.currentPath)
         AppLog.info("whitelist", "monitor ping start active=\(WhitelistStatusStore.activeEndpoint.rawValue) status=\(WhitelistStatusStore.current.rawValue) bootstrap=\(bootstrapDone) pending=\(pendingTarget?.rawValue ?? "none") path={\(pathSelection.summary)} blocked=\(WhitelistProbePreferences.testHost) allowed=\(WhitelistProbePreferences.whitelistHost)")
-        let result = await WhitelistProbeEngine.runAsync(interfaceIndex: pathSelection.interfaceIndex)
+        let result = await WhitelistProbeEngine.runAsync(
+            interfaceIndex: pathSelection.interfaceIndex,
+            interface: pathSelection.interface,
+            allowDefaultRouteFallback: true
+        )
         guard gen == generation, !Task.isCancelled else { return Self.cycleInterval }
         for line in WhitelistProbeEngine.detailedLogLines(result) {
             AppLog.info("whitelist", "monitor probe \(line)")

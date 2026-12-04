@@ -21,7 +21,7 @@ use crate::olc::engine::{
     RefreshFn, SessionCallbacks, VideoSampleCallback,
 };
 
-pub const DEFAULT_DIRECT_ENGINE: &str = "livekit";
+pub const DEFAULT_DIRECT_ENGINE: &str = "goolom";
 
 #[derive(Clone, Default)]
 pub struct BuiltinConfig {

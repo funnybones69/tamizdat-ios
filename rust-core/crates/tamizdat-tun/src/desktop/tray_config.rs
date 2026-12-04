@@ -40,19 +40,6 @@ pub struct TrayProfile {
     pub transport: String,
     pub debug: bool,
     pub debug_listen: String,
-    pub fragpoc_workers: i32,
-    pub fragpoc_down_window: i32,
-    pub fragpoc_secure: bool,
-    pub fragpoc_dial_concurrency: i32,
-    pub fragpoc_active_concurrency: i32,
-    pub fragpoc_dial_timeout_ms: i32,
-    pub fragpoc_open_interval_ms: i32,
-    pub fragpoc_target_cooldown_ms: i32,
-    pub fragpoc_target_cooldown_max_ms: i32,
-    pub fragpoc_min_attempt_ms: i32,
-    pub fragpoc_recovery_threshold: i32,
-    pub fragpoc_recovery_backoff_ms: i32,
-    pub fragpoc_udp_policy: String,
     pub min_transports: u32,
     pub max_transports: u32,
     pub sni: String,
@@ -201,87 +188,15 @@ pub fn parse_tray_uri(raw_uri: &str) -> Result<TrayProfile, String> {
 
     let transport = match get("transport").trim().to_ascii_lowercase().as_str() {
         "" | "h2" => "h2".to_string(),
-        "fragpoc" => "fragpoc".to_string(),
-        _ => return Err("config: 'transport' must be 'h2' or 'fragpoc'".to_string()),
+        other => {
+            return Err(format!(
+                "config: 'transport' must be 'h2' (got {other:?})"
+            ));
+        }
     };
 
     let debug = parse_optional_bool(get("debug"), "debug")?;
     let debug_listen = get("debug_listen").trim().to_string();
-    let mut fragpoc_workers = parse_optional_int(get("fragpoc_workers"), "fragpoc_workers")?;
-    if fragpoc_workers <= 0 {
-        fragpoc_workers = 64;
-    }
-    if fragpoc_workers > 120 {
-        fragpoc_workers = 120;
-    }
-    let mut fragpoc_down_window =
-        parse_optional_int(get("fragpoc_down_window"), "fragpoc_down_window")?;
-    if fragpoc_down_window < 0 {
-        return Err("config: 'fragpoc_down_window' must be >= 0".to_string());
-    }
-    if fragpoc_down_window > 16 {
-        fragpoc_down_window = 16;
-    }
-    let fragpoc_secure = parse_optional_bool(get("fragpoc_secure"), "fragpoc_secure")?;
-    let fragpoc_dial_concurrency =
-        parse_optional_int(get("fragpoc_dial_concurrency"), "fragpoc_dial_concurrency")?;
-    let fragpoc_active_concurrency = parse_optional_int(
-        get("fragpoc_active_concurrency"),
-        "fragpoc_active_concurrency",
-    )?;
-    let fragpoc_dial_timeout_ms =
-        parse_optional_int(get("fragpoc_dial_timeout_ms"), "fragpoc_dial_timeout_ms")?;
-    let fragpoc_open_interval_ms =
-        parse_optional_int(get("fragpoc_open_interval_ms"), "fragpoc_open_interval_ms")?;
-    let fragpoc_target_cooldown_ms = parse_optional_int(
-        get("fragpoc_target_cooldown_ms"),
-        "fragpoc_target_cooldown_ms",
-    )?;
-    let fragpoc_target_cooldown_max_ms = parse_optional_int(
-        get("fragpoc_target_cooldown_max_ms"),
-        "fragpoc_target_cooldown_max_ms",
-    )?;
-    let fragpoc_min_attempt_ms =
-        parse_optional_int(get("fragpoc_min_attempt_ms"), "fragpoc_min_attempt_ms")?;
-    let fragpoc_recovery_threshold = parse_optional_int(
-        get("fragpoc_recovery_threshold"),
-        "fragpoc_recovery_threshold",
-    )?;
-    let fragpoc_recovery_backoff_ms = parse_optional_int(
-        get("fragpoc_recovery_backoff_ms"),
-        "fragpoc_recovery_backoff_ms",
-    )?;
-
-    if fragpoc_dial_concurrency < 0
-        || fragpoc_active_concurrency < 0
-        || fragpoc_dial_timeout_ms < 0
-        || fragpoc_open_interval_ms < 0
-        || fragpoc_min_attempt_ms < 0
-    {
-        return Err("config: negative fragpoc tuning parameter".to_string());
-    }
-    if fragpoc_target_cooldown_ms < -1
-        || fragpoc_target_cooldown_max_ms < -1
-        || fragpoc_recovery_threshold < -1
-        || fragpoc_recovery_backoff_ms < -1
-    {
-        return Err("config: fragpoc cooldown/recovery parameter must be >= -1".to_string());
-    }
-
-    let fragpoc_udp_policy = match get("fragpoc_udp_policy")
-        .trim()
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "" | "dns-only" => "dns-only".to_string(),
-        "all" => "all".to_string(),
-        "off" => "off".to_string(),
-        _ => {
-            return Err(
-                "config: 'fragpoc_udp_policy' must be 'dns-only', 'all', or 'off'".to_string(),
-            );
-        }
-    };
 
     let mut bypass_routes = Vec::new();
     if let Some(vals) = params.get("bypass_routes") {
@@ -325,19 +240,6 @@ pub fn parse_tray_uri(raw_uri: &str) -> Result<TrayProfile, String> {
         transport,
         debug,
         debug_listen,
-        fragpoc_workers,
-        fragpoc_down_window,
-        fragpoc_secure,
-        fragpoc_dial_concurrency,
-        fragpoc_active_concurrency,
-        fragpoc_dial_timeout_ms,
-        fragpoc_open_interval_ms,
-        fragpoc_target_cooldown_ms,
-        fragpoc_target_cooldown_max_ms,
-        fragpoc_min_attempt_ms,
-        fragpoc_recovery_threshold,
-        fragpoc_recovery_backoff_ms,
-        fragpoc_udp_policy,
         min_transports: parsed.min_transports,
         max_transports: parsed.max_transports,
         sni: parsed.server_name,

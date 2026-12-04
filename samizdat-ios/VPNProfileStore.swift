@@ -97,14 +97,6 @@ final class VPNProfileStore {
         return manager.connection.status
     }
 
-    func extensionLogs() async -> String? {
-        try? await sendProviderMessage("logs")
-    }
-
-    func clearExtensionLogs() async {
-        _ = try? await sendProviderMessage("clearLogs")
-    }
-
     /// IPA-P: live-switch the active endpoint without disconnecting the
     /// VPN. The CALLER owns the EndpointModeStore write (single writer:
     /// SettingsView's mode picker) — this only pokes the extension via
@@ -157,17 +149,17 @@ final class VPNProfileStore {
         _ = try? await sendProviderMessage("refreshWhitelistProbes")
     }
 
-    /// Live-applies a changed VKS ladder (provider order / enable flags)
-    /// to the running extension. The extension re-reads the App Group
-    /// ladder spec and re-arms the native room transport. No-op while
-    /// disconnected — the next connect reads the same keys anyway.
+    /// Live-applies updated Telemost VKS parameters (shortid / wake DNS /
+    /// wake zone / static rooms) to the running extension. The extension
+    /// re-reads App Group defaults and re-arms the native Telemost transport.
+    /// No-op while disconnected — the next connect reads the same keys anyway.
     func refreshVKSLadder() async {
         _ = try? await sendProviderMessage("refreshVKSLadder")
     }
 
-    /// Sends provider cookies to the server through the running tunnel.
+    /// Sends Yandex Telemost cookies to the server through the running tunnel.
     /// Returns nil on success, otherwise a short user-facing error.
-    func uploadVKSCredentials(provider: String, cookieHeader: String) async -> String? {
+    func uploadVKSCredentials(provider: String = VKSPreferences.providerID, cookieHeader: String) async -> String? {
         let header = cookieHeader
             .replacingOccurrences(of: "\r", with: "")
             .replacingOccurrences(of: "\n", with: "")

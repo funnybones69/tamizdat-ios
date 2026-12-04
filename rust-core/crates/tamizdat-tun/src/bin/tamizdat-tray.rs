@@ -107,8 +107,8 @@ mod win_tray {
 
     use parking_lot::Mutex;
     use tamizdat_client::{
-        build_transport_dialer, serve_socks5, ClientConfig, FragpocTransportConfig, Socks5Config,
-        TransportConfig, TransportMode,
+        build_transport_dialer, serve_socks5, ClientConfig, Socks5Config, TransportConfig,
+        TransportMode,
     };
     use tamizdat_tun::desktop::{
         classify_connection_log, ConnectionLogSignal, LogRing, TrayConfigSet,
@@ -206,14 +206,6 @@ mod win_tray {
                     let mode = TransportMode::parse(&profile.transport).unwrap_or_default();
                     let tcfg = TransportConfig {
                         mode,
-                        fragpoc: FragpocTransportConfig {
-                            server_addr: h2_cfg.server_addr.clone(),
-                            short_id: h2_cfg.master_short_id,
-                            secure: profile.fragpoc_secure,
-                            workers: profile.fragpoc_workers.max(0) as usize,
-                            down_window: profile.fragpoc_down_window.max(0) as usize,
-                            ..FragpocTransportConfig::default()
-                        },
                         h2: h2_cfg,
                         ..TransportConfig::default()
                     };

@@ -1,10 +1,8 @@
 //! Shared OLC transport abstractions, registry, `common` wire/rate-limit/KCP helpers,
-//! and all 4 carriers (`datachannel`, `seichannel`, `vp8channel`, `videochannel`).
+//! and carriers (`vp8channel` for Telemost, plus `datachannel` for loopback tests).
 
 pub mod common;
 pub mod datachannel;
-pub mod seichannel;
-pub mod videochannel;
 pub mod vp8channel;
 
 use std::collections::HashMap;
@@ -44,8 +42,6 @@ pub enum TransportOptions {
     #[default]
     None,
     Vp8(vp8channel::Options),
-    Sei(seichannel::Options),
-    Video(videochannel::Options),
 }
 
 pub type DataCallback = Arc<dyn Fn(&[u8]) + Send + Sync>;
@@ -203,14 +199,6 @@ fn registry() -> &'static RwLock<HashMap<String, TransportFactory>> {
         m.insert(
             "vp8channel".to_owned(),
             Arc::new(|cfg| Box::pin(async move { vp8channel::new_transport(cfg).await })),
-        );
-        m.insert(
-            "seichannel".to_owned(),
-            Arc::new(|cfg| Box::pin(async move { seichannel::new_transport(cfg).await })),
-        );
-        m.insert(
-            "videochannel".to_owned(),
-            Arc::new(|cfg| Box::pin(async move { videochannel::new_transport(cfg).await })),
         );
         RwLock::new(m)
     })

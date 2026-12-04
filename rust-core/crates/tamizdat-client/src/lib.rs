@@ -30,6 +30,5 @@ pub use socks5::{serve_socks5, Socks5Config};
 #[cfg(feature = "full")]
 pub use transport::{
     build_transport_dialer, build_vks_ladder_configs, run_vks_ladder, tamizdat_client_factory,
-    FragpocTransportConfig, TransportConfig, TransportDialer, TransportMode, VkTurnTransportConfig,
-    VksTransportConfig,
+    TransportConfig, TransportDialer, TransportMode, VksTransportConfig,
 };

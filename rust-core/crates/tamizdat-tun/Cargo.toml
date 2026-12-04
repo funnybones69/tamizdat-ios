@@ -9,7 +9,6 @@ default = ["full"]
 full = [
     "dep:tamizdat-fakeip",
     "dep:tamizdat-routing",
-    "dep:tamizdat-transports",
     "dep:tamizdat-client",
     "dep:tracing-subscriber",
     "dep:hex",
@@ -56,7 +55,6 @@ required-features = ["full"]
 tamizdat-core = { path = "../tamizdat-core" }
 tamizdat-fakeip = { path = "../tamizdat-fakeip", optional = true }
 tamizdat-routing = { path = "../tamizdat-routing", optional = true }
-tamizdat-transports = { path = "../tamizdat-transports", optional = true }
 tamizdat-client = { path = "../tamizdat-client", optional = true }
 
 tokio.workspace = true

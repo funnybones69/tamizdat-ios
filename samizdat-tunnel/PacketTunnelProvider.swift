@@ -339,10 +339,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
 
         if policy.usesVKS && VKSPreferences.isConfigured(profileBlob: activeBlob) {
-            appendExtLog("info: [vks] NATIVE upstream configured in Rust core (ladder=\(VKSPreferences.ladderSpec(profileBlob: activeBlob)))")
-            ExtLog.info("[vks] NATIVE upstream configured in Rust core")
+            appendExtLog("info: [vks] NATIVE Telemost upstream configured in Rust core (specs=\(VKSPreferences.telemostSpecs(profileBlob: activeBlob)))")
+            ExtLog.info("[vks] NATIVE Telemost upstream configured in Rust core")
         } else {
-            let vksReason = policy.usesVKS ? "no VKS key configured" : "endpoint is not whitelist"
+            let vksReason = policy.usesVKS ? "Telemost not configured (missing shortid or wake zone/rooms)" : "endpoint is not whitelist"
             appendExtLog("info: [vks] chain inactive (\(vksReason))")
             ExtLog.info("[vks] chain inactive (\(vksReason))")
         }
@@ -645,11 +645,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         if policy.usesVKS && VKSPreferences.isConfigured(profileBlob: configBlob) {
             root["vks"] = [
                 "mode": "native",
-                "specs": VKSPreferences.ladderSpec(profileBlob: configBlob),
+                "specs": VKSPreferences.telemostSpecs(profileBlob: configBlob),
                 "short_id_hex": VKSPreferences.beaconShortIDHex(profileBlob: configBlob),
                 "wake_dns": VKSPreferences.wakeDNS(profileBlob: configBlob),
                 "wake_zone": VKSPreferences.wakeZone(profileBlob: configBlob),
-                "listen_port": VKSPreferences.listenPort,
             ]
         }
         guard let data = try? JSONSerialization.data(withJSONObject: root),
@@ -660,7 +659,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     private static func startVKSNative(profileBlob: String) -> String {
-        let specs = VKSPreferences.ladderSpec(profileBlob: profileBlob)
+        let specs = VKSPreferences.telemostSpecs(profileBlob: profileBlob)
         let shortID = VKSPreferences.beaconShortIDHex(profileBlob: profileBlob)
         let wakeDNS = VKSPreferences.wakeDNS(profileBlob: profileBlob)
         let wakeZone = VKSPreferences.wakeZone(profileBlob: profileBlob)
@@ -804,13 +803,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         case "refreshVKSLadder":
             let policy = self.upstreamPolicy(mode: EndpointModeStore.current, backup: backupBlob)
             let blob = Self.pick(mode: EndpointModeStore.current, primary: primaryBlob, backup: backupBlob)
-            appendExtLog("info: app requested VKS ladder refresh → effective=\(policy.effectiveEndpoint.rawValue) ladder=\(VKSPreferences.ladderSpec(profileBlob: blob))")
+            appendExtLog("info: app requested Telemost VKS refresh → effective=\(policy.effectiveEndpoint.rawValue) specs=\(VKSPreferences.telemostSpecs(profileBlob: blob))")
             if policy.usesVKS && VKSPreferences.isConfigured(profileBlob: blob) {
                 let vksStatus = Self.startVKSNative(profileBlob: blob)
-                appendExtLog("info: [vks] ladder refresh re-armed: \(vksStatus)")
+                appendExtLog("info: [vks] Telemost refresh re-armed: \(vksStatus)")
             } else {
                 _ = Self.takeCString(tamizdat_ios_stop_vks())
-                appendExtLog("info: [vks] ladder refresh — carrier inactive, room transport stopped")
+                appendExtLog("info: [vks] Telemost refresh — carrier inactive, room transport stopped")
             }
             completionHandler?("vksLadderRefreshed".data(using: .utf8))
 
@@ -830,7 +829,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             let policy = self.upstreamPolicy(mode: mode, backup: backupBlob)
             let vksRunning = (Self.boolValue(stats, "vksRunning") ?? false)
                 || (Self.boolValue(stats, "vksNativeRunning") ?? false)
-                || (Self.boolValue(stats, "vksOlcRunning") ?? false)
             let actualUpstream = vksRunning ? "vks" : "h2"
             let loginRequired = Self.stringValue(stats, "loginRequired")
             let payload: [String: Any] = [
@@ -972,6 +970,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         var probeTargets: [String] = []
         probeTargets.append(contentsOf: WhitelistProbePreferences.foreignControlTargets)
         probeTargets.append(contentsOf: WhitelistProbePreferences.domesticAllowlistedTargets)
+        let wakeDNSHost = VKSPreferences.wakeDNSHost(profileBlob: combinedConfigBlob)
+        if !wakeDNSHost.isEmpty {
+            probeTargets.append(wakeDNSHost)
+        }
         var addedProbeIPs = Set<String>()
         for target in probeTargets {
             let ips = Self.resolveProbeTargetIPv4(target, log: appendExtLog)

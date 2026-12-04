@@ -8,7 +8,6 @@ license.workspace = true
 default = ["full"]
 full = [
     "dep:tamizdat-routing",
-    "dep:tamizdat-transports",
     "dep:tamizdat-vks",
     "dep:clap",
     "dep:tracing-subscriber",
@@ -26,7 +25,6 @@ tamizdat-auth = { path = "../tamizdat-auth" }
 tamizdat-tlshand = { path = "../tamizdat-tlshand" }
 tamizdat-h2 = { path = "../tamizdat-h2" }
 tamizdat-routing = { path = "../tamizdat-routing", optional = true }
-tamizdat-transports = { path = "../tamizdat-transports", optional = true }
 tamizdat-vks = { path = "../tamizdat-vks", optional = true }
 anyhow.workspace = true
 arc-swap.workspace = true

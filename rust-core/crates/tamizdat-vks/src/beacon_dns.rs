@@ -36,6 +36,16 @@ pub fn login_required_providers() -> Vec<String> {
     out
 }
 
+/// Removes `provider` from the client-side login-required cache (e.g. right after
+/// a successful in-tunnel credential upload so UI clears its prompt immediately).
+pub fn clear_login_required_provider(provider: &str) {
+    let target = provider.trim().to_ascii_lowercase();
+    if target.is_empty() {
+        return;
+    }
+    login_required_lock().lock().retain(|p| p != &target);
+}
+
 fn record_login_flags(flags: &[String]) {
     let mut providers = Vec::new();
     for f in flags {
@@ -449,7 +459,7 @@ pub async fn send_wake(
     sock.connect(dns_server).await?;
     sock.send(&query).await?;
     let mut buf = [0u8; 512];
-    let _ = tokio::time::timeout(Duration::from_secs(5), sock.recv(&mut buf)).await;
+    let _ = tokio::time::timeout(Duration::from_secs(3), sock.recv(&mut buf)).await;
     Ok(())
 }
 
@@ -480,7 +490,7 @@ pub async fn send_wake_provider(
     sock.connect(dns_server).await?;
     sock.send(&query).await?;
     let mut buf = [0u8; 512];
-    let n = tokio::time::timeout(Duration::from_secs(12), sock.recv(&mut buf))
+    let n = tokio::time::timeout(Duration::from_secs(3), sock.recv(&mut buf))
         .await
         .map_err(|_| anyhow::anyhow!("wake read timeout"))??;
     let strs = parse_txt_answer_all(&buf[..n])?;

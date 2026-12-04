@@ -22,14 +22,6 @@ struct Args {
     config: String,
     #[arg(long = "transport", default_value = "h2")]
     transport: String,
-    #[arg(long = "fragpoc-workers", default_value_t = 64)]
-    fragpoc_workers: usize,
-    #[arg(long = "fragpoc-down-window", default_value_t = 0)]
-    fragpoc_down_window: usize,
-    #[arg(long = "fragpoc-secure", default_value_t = false)]
-    fragpoc_secure: bool,
-    #[arg(long = "fragpoc-udp-policy", default_value = "")]
-    fragpoc_udp_policy: String,
     #[arg(long = "tun-name", default_value = "Samizdat")]
     tun_name: String,
     #[arg(long = "mtu", default_value_t = 1500)]
@@ -163,20 +155,10 @@ async fn main() -> ExitCode {
     };
 
     let mode = args.transport.trim().to_ascii_lowercase();
-    if mode != "h2" && mode != "fragpoc" {
-        eprintln!("--transport must be h2 or fragpoc");
+    if mode != "h2" {
+        eprintln!("--transport must be h2");
         return ExitCode::from(2);
     }
-
-    let udp_policy = match args.fragpoc_udp_policy.trim().to_ascii_lowercase().as_str() {
-        "" if mode == "fragpoc" => "dns-only".to_string(),
-        "" => "all".to_string(),
-        v @ ("dns-only" | "all" | "off") => v.to_string(),
-        _ => {
-            eprintln!("--fragpoc-udp-policy must be dns-only, all, or off");
-            return ExitCode::from(2);
-        }
-    };
 
     let selective_refresh = parse_go_duration(&args.selective_refresh)
         .ok()
@@ -209,7 +191,6 @@ async fn main() -> ExitCode {
 
     let blocked_endpoints = protected_server_endpoints(&parsed.server_addr).await;
 
-    let is_fragpoc = mode == "fragpoc";
     let mut tun_opts = TunOptions {
         name: args.tun_name.clone(),
         mtu: args.mtu,
@@ -220,52 +201,15 @@ async fn main() -> ExitCode {
         tun_ip: args.tun_ip.clone(),
         tun_prefix: args.tun_prefix,
         auto_route: args.auto_route,
-        dial_attempt_timeout: if is_fragpoc {
-            Duration::from_millis(4500)
-        } else {
-            Duration::from_secs(3)
-        },
-        dial_concurrency: if args.dial_concurrency > 0 {
-            args.dial_concurrency
-        } else if is_fragpoc {
-            6
-        } else {
-            0
-        },
-        dial_active_concurrency: if args.dial_active_concurrency > 0 {
-            args.dial_active_concurrency
-        } else if is_fragpoc {
-            48
-        } else {
-            0
-        },
-        dial_open_interval: if is_fragpoc {
-            Duration::from_millis(750)
-        } else {
-            Duration::ZERO
-        },
-        dial_target_cooldown: is_fragpoc.then(|| Duration::from_secs(3)),
-        dial_target_cooldown_max: is_fragpoc.then(|| Duration::from_secs(30)),
-        dial_min_attempt_budget: if is_fragpoc {
-            Duration::from_millis(1500)
-        } else {
-            Duration::ZERO
-        },
-        dial_recovery_threshold: if args.dial_recovery_threshold > 0 {
-            args.dial_recovery_threshold
-        } else if is_fragpoc {
-            12
-        } else {
-            0
-        },
-        dial_recovery_backoff: if is_fragpoc {
-            Duration::from_secs(15)
-        } else {
-            Duration::ZERO
-        },
-        drop_private_destinations: is_fragpoc,
-        drop_all_udp: is_fragpoc && udp_policy == "off",
-        drop_non_dns_udp: is_fragpoc && udp_policy == "dns-only",
+        dial_attempt_timeout: Duration::from_secs(3),
+        dial_concurrency: args.dial_concurrency,
+        dial_active_concurrency: args.dial_active_concurrency,
+        dial_open_interval: Duration::ZERO,
+        dial_target_cooldown: None,
+        dial_target_cooldown_max: None,
+        dial_min_attempt_budget: Duration::ZERO,
+        dial_recovery_threshold: args.dial_recovery_threshold,
+        dial_recovery_backoff: Duration::ZERO,
         blocked_endpoints,
         ..TunOptions::default()
     };
@@ -354,8 +298,7 @@ struct WindowsRunParams {
 #[cfg(windows)]
 async fn run_windows(args: &Args, params: WindowsRunParams) -> std::io::Result<()> {
     use tamizdat_client::{
-        build_transport_dialer, ClientConfig, FragpocTransportConfig, TransportConfig,
-        TransportMode,
+        build_transport_dialer, ClientConfig, TransportConfig, TransportMode,
     };
     use tamizdat_routing::os_route::{
         cleanup_orphan_tun_routes, configure_auto_routing, next_hop_from_tun_ip, AutoRouteConfig,
@@ -381,14 +324,6 @@ async fn run_windows(args: &Args, params: WindowsRunParams) -> std::io::Result<(
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
     let tcfg = TransportConfig {
         mode: transport_mode,
-        fragpoc: FragpocTransportConfig {
-            server_addr: params.parsed.server_addr.clone(),
-            short_id: params.parsed.master_short_id,
-            secure: args.fragpoc_secure,
-            workers: args.fragpoc_workers,
-            down_window: args.fragpoc_down_window,
-            ..FragpocTransportConfig::default()
-        },
         h2: h2_cfg,
         ..TransportConfig::default()
     };

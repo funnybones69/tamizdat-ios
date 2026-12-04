@@ -23,13 +23,16 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 use uuid::Uuid;
 use webrtc::api::interceptor_registry::register_default_interceptors;
 use webrtc::api::media_engine::MediaEngine;
+use webrtc::api::setting_engine::SettingEngine;
 use webrtc::api::APIBuilder;
+use webrtc::ice::network_type::NetworkType;
 use webrtc::ice_transport::ice_candidate::RTCIceCandidateInit;
 use webrtc::ice_transport::ice_server::RTCIceServer;
 use webrtc::interceptor::registry::Registry;
 use webrtc::media::Sample;
 use webrtc::peer_connection::configuration::RTCConfiguration;
 use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
+use webrtc::peer_connection::policy::ice_transport_policy::RTCIceTransportPolicy;
 use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
 use webrtc::peer_connection::RTCPeerConnection;
 use webrtc::rtp::codecs::vp8::Vp8Packet;
@@ -233,7 +236,10 @@ impl GoolomSession {
         })
     }
 
-    fn parse_ice_servers(server_hello: &Value) -> Vec<RTCIceServer> {
+    /// Extracts ICE servers from Goolom `serverHello` and synthesizes/prepends
+    /// `turns:<host>:443?transport=tcp` alongside every plain `turn:<host>:443?transport=tcp`
+    /// URL (using the same credentials) so strict L7 SNI DPI networks see TLS 1.3 to port 443.
+    pub fn parse_ice_servers(server_hello: &Value) -> Vec<RTCIceServer> {
         let Some(arr) = server_hello
             .pointer("/rtcConfiguration/iceServers")
             .and_then(Value::as_array)
@@ -242,18 +248,29 @@ impl GoolomSession {
         };
         let mut servers = Vec::new();
         for item in arr {
-            let urls: Vec<String> = item
-                .get("urls")
-                .and_then(Value::as_array)
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|v| v.as_str().map(ToOwned::to_owned))
-                        .collect()
-                })
-                .unwrap_or_default();
-            if urls.is_empty() {
+            let raw_urls: Vec<String> = match item.get("urls") {
+                Some(Value::Array(a)) => a
+                    .iter()
+                    .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                    .collect(),
+                Some(Value::String(s)) => vec![s.clone()],
+                _ => Vec::new(),
+            };
+            if raw_urls.is_empty() {
                 continue;
             }
+            let mut urls: Vec<String> = Vec::with_capacity(raw_urls.len() + 2);
+            for u in &raw_urls {
+                if let Some(turns_url) = synthesize_turns_443(u) {
+                    if !raw_urls.iter().any(|x| x.eq_ignore_ascii_case(&turns_url))
+                        && !urls.iter().any(|x| x.eq_ignore_ascii_case(&turns_url))
+                    {
+                        urls.push(turns_url);
+                    }
+                }
+            }
+            urls.extend(raw_urls);
+
             servers.push(RTCIceServer {
                 urls,
                 username: item
@@ -271,15 +288,65 @@ impl GoolomSession {
         normalise_ice_servers(servers)
     }
 
+    /// Builds `RTCConfiguration` from `serverHello` ICE servers and optional relay-only mode.
+    pub fn build_rtc_configuration(server_hello: &Value, relay_only: bool) -> RTCConfiguration {
+        RTCConfiguration {
+            ice_servers: Self::parse_ice_servers(server_hello),
+            ice_transport_policy: if relay_only {
+                RTCIceTransportPolicy::Relay
+            } else {
+                RTCIceTransportPolicy::All
+            },
+            ..Default::default()
+        }
+    }
+
     async fn build_api() -> anyhow::Result<webrtc::api::API> {
         let mut m = MediaEngine::default();
         m.register_default_codecs()?;
         let mut registry = Registry::new();
         registry = register_default_interceptors(registry, &mut m)?;
+        let mut se = SettingEngine::default();
+        let force_tcp = env_flag_enabled("VKS_FORCE_TCP");
+        let net_types = if force_tcp {
+            vec![NetworkType::Tcp4]
+        } else {
+            vec![NetworkType::Udp4, NetworkType::Tcp4]
+        };
+        se.set_network_types(net_types);
         Ok(APIBuilder::new()
             .with_media_engine(m)
             .with_interceptor_registry(registry)
+            .with_setting_engine(se)
             .build())
+    }
+}
+
+fn env_flag_enabled(name: &str) -> bool {
+    std::env::var(name)
+        .map(|v| {
+            let t = v.trim();
+            t == "1" || t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("yes")
+        })
+        .unwrap_or(false)
+}
+
+/// If `url` is a plain `turn:<host>:443?transport=tcp` URL, returns the matching
+/// `turns:<host>:443?transport=tcp` TLS variant.
+pub fn synthesize_turns_443(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    let rest = trimmed
+        .strip_prefix("turn:")
+        .or_else(|| trimmed.strip_prefix("TURN:"))?;
+    let (host_port, query) = rest.split_once('?')?;
+    let port_ok = host_port.ends_with(":443");
+    let has_tcp = query
+        .split('&')
+        .any(|kv| kv.eq_ignore_ascii_case("transport=tcp"));
+    if port_ok && has_tcp {
+        Some(format!("turns:{rest}"))
+    } else {
+        None
     }
 }
 
@@ -289,12 +356,92 @@ impl EngineSession for GoolomSession {
         if self.closed.load(Ordering::Acquire) {
             anyhow::bail!("goolom session closed");
         }
+        let wants_video = self.callbacks.video_handler.read().is_some();
+
+        // 1. Open WebSocket signaling and send `hello` BEFORE creating PeerConnections.
+        //    In `webrtc` 0.14, `RTCPeerConnection::set_configuration()` does NOT update
+        //    `ice_gatherer.validated_servers`; ICE/TURN servers MUST be supplied at
+        //    `new_peer_connection()` time from `serverHello`.
+        let (ws_stream, _) = tokio_tungstenite::connect_async(&self.cfg.url).await?;
+        let (mut ws_sink, mut ws_rx) = ws_stream.split();
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
+        *self.ws_tx.write() = Some(out_tx.clone());
+
+        // WS writer task
+        let closed_w = Arc::clone(&self.closed);
+        let write_h = tokio::spawn(async move {
+            while let Some(txt) = out_rx.recv().await {
+                if closed_w.load(Ordering::Acquire) {
+                    break;
+                }
+                if ws_sink.send(WsMessage::Text(txt.into())).await.is_err() {
+                    break;
+                }
+            }
+        });
+        self.tasks.lock().push(write_h);
+
+        // Send initial hello
+        Self::send_json(&out_tx, &self.build_hello(wants_video));
+
+        // 2. Await `serverHello` (buffering any early signaling frames that arrive alongside it).
+        let mut pending_msgs: Vec<Value> = Vec::new();
+        let mut server_hello_val: Option<Value> = None;
+        let hello_deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+        while server_hello_val.is_none() {
+            let rem = hello_deadline.saturating_duration_since(tokio::time::Instant::now());
+            if rem.is_zero() {
+                let _ = self.close();
+                anyhow::bail!("goolom: timed out waiting for serverHello");
+            }
+            let next_msg = tokio::time::timeout(rem, ws_rx.next())
+                .await
+                .map_err(|_| anyhow::anyhow!("goolom: serverHello timeout"))?;
+            let Some(Ok(msg)) = next_msg else {
+                let _ = self.close();
+                anyhow::bail!("goolom: websocket closed before serverHello");
+            };
+            let WsMessage::Text(txt) = msg else {
+                continue;
+            };
+            let Ok(val) = serde_json::from_str::<Value>(&txt) else {
+                continue;
+            };
+            if val.get("ping").is_some() {
+                let uid = val.get("uid").and_then(Value::as_str).unwrap_or("");
+                Self::send_json(&out_tx, &json!({ "uid": uid, "pong": {} }));
+                continue;
+            }
+            if val.get("bye").is_some() || val.get("conferenceEnded").is_some() {
+                self.callbacks.fire_ended("conference ended");
+                let _ = self.close();
+                anyhow::bail!("goolom: conference ended before serverHello");
+            }
+            if val.get("serverHello").is_some() {
+                server_hello_val = Some(val);
+            } else {
+                pending_msgs.push(val);
+            }
+        }
+        let sh_envelope = server_hello_val.expect("serverHello checked above");
+        let sh_body = &sh_envelope["serverHello"];
+        let sh_uid = sh_envelope
+            .get("uid")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+
+        // 3. Instantiate PeerConnections WITH the parsed `serverHello` ICE/TURN servers
+        //    (including synthesized `turns:<host>:443?transport=tcp` URLs) and TCP4 enabled.
         let api = Self::build_api().await?;
-        let rtc_cfg = RTCConfiguration::default();
+        let relay_only = env_flag_enabled("VKS_ICE_RELAY_ONLY");
+        let rtc_cfg = Self::build_rtc_configuration(sh_body, relay_only);
+        tracing::info!(
+            "goolom: creating peer connections with {} ICE server(s) (relay_only={relay_only})",
+            rtc_cfg.ice_servers.len()
+        );
         let pc_sub = Arc::new(api.new_peer_connection(rtc_cfg.clone()).await?);
         let pc_pub = Arc::new(api.new_peer_connection(rtc_cfg).await?);
 
-        let wants_video = self.callbacks.video_handler.read().is_some();
         if wants_video {
             let track = Arc::new(TrackLocalStaticSample::new(
                 RTCRtpCodecCapability {
@@ -419,11 +566,6 @@ impl EngineSession for GoolomSession {
             Box::pin(async {})
         }));
 
-        let (ws_stream, _) = tokio_tungstenite::connect_async(&self.cfg.url).await?;
-        let (mut ws_sink, mut ws_rx) = ws_stream.split();
-        let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
-        *self.ws_tx.write() = Some(out_tx.clone());
-
         // Forward local ICE candidates for SUBSCRIBER and PUBLISHER
         let tx_sub_ice = out_tx.clone();
         pc_sub.on_ice_candidate(Box::new(move |cand| {
@@ -473,29 +615,7 @@ impl EngineSession for GoolomSession {
             })
         }));
 
-        // WS writer task
-        let closed_w = Arc::clone(&self.closed);
-        let write_h = tokio::spawn(async move {
-            while let Some(txt) = out_rx.recv().await {
-                if closed_w.load(Ordering::Acquire) {
-                    break;
-                }
-                if ws_sink.send(WsMessage::Text(txt.into())).await.is_err() {
-                    break;
-                }
-            }
-        });
-
-        // Send initial hello
-        Self::send_json(&out_tx, &self.build_hello(wants_video));
-
-        // WS signaling reader task
-        let tx_sig = out_tx.clone();
-        let sub_sig = Arc::clone(&pc_sub);
-        let pub_sig = Arc::clone(&pc_pub);
-        let closed_sig = Arc::clone(&self.closed);
-        let notify_sig = Arc::clone(&self.closed_notify);
-        let cbs_sig = Arc::clone(&self.callbacks);
+        // Acknowledge serverHello and start telemetry loop if configured.
         let peer_id = self.cfg.token.clone();
         let room_id = self.cfg.extra.get("roomID").cloned().unwrap_or_default();
         let name = self.cfg.name.clone();
@@ -505,103 +625,106 @@ impl EngineSession for GoolomSession {
             .get("telemetryReferer")
             .cloned()
             .unwrap_or_default();
+        if let Some(ep) = sh_body
+            .pointer("/telemetryConfiguration/logEndpoint")
+            .or_else(|| sh_body.pointer("/telemetryConfiguration/endpoint"))
+            .or_else(|| sh_body.pointer("/telemetryConfiguration/url"))
+            .and_then(Value::as_str)
+        {
+            if telemetry_endpoint_allowed(ep) {
+                let ep_owned = ep.to_owned();
+                let interval_ms = sh_body
+                    .pointer("/telemetryConfiguration/sendingInterval")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(DEFAULT_TELEMETRY_INTERVAL.as_millis() as f64)
+                    .clamp(1000.0, 300_000.0);
+                let closed_t = Arc::clone(&self.closed);
+                let pid_t = peer_id.clone();
+                let rid_t = room_id.clone();
+                let name_t = name.clone();
+                let ref_t = referer.clone();
+                let tel_h = tokio::spawn(async move {
+                    let client = build_http_client(&NetOptions::default());
+                    let mut iv = tokio::time::interval(Duration::from_millis(interval_ms as u64));
+                    let mut first = true;
+                    while !closed_t.load(Ordering::Acquire) {
+                        let ev = if first {
+                            first = false;
+                            "join"
+                        } else {
+                            "stats"
+                        };
+                        let ts = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map(|d| d.as_millis() as u64)
+                            .unwrap_or(0);
+                        let mut req = client
+                            .post(&ep_owned)
+                            .header("X-Requested-With", "XMLHttpRequest")
+                            .header("Client-Instance-Id", Uuid::new_v4().to_string())
+                            .header("X-Telemost-Client-Version", "187.1.0")
+                            .header("Idempotency-Key", Uuid::new_v4().to_string())
+                            .json(&json!({
+                                "event": ev,
+                                "timestamp": ts,
+                                "peerId": pid_t,
+                                "roomId": rid_t,
+                                "displayName": name_t,
+                                "implementation": "browser",
+                            }));
+                        if !ref_t.is_empty() {
+                            req = req.header("Referer", &ref_t);
+                        }
+                        let _ = req.send().await;
+                        iv.tick().await;
+                    }
+                });
+                self.tasks.lock().push(tel_h);
+            }
+        }
+        if !sh_uid.is_empty() {
+            Self::send_json(
+                &out_tx,
+                &json!({ "uid": sh_uid, "ack": { "status": { "code": "OK" } } }),
+            );
+        }
+
+        // 4. WS signaling reader task (draining any frames buffered before serverHello first).
+        let tx_sig = out_tx.clone();
+        let sub_sig = Arc::clone(&pc_sub);
+        let pub_sig = Arc::clone(&pc_pub);
+        let closed_sig = Arc::clone(&self.closed);
+        let notify_sig = Arc::clone(&self.closed_notify);
+        let cbs_sig = Arc::clone(&self.callbacks);
 
         let read_h = tokio::spawn(async move {
             let mut pub_sent = false;
-            let mut telemetry_started = false;
-            while let Some(Ok(msg)) = ws_rx.next().await {
+            let mut buffered = std::collections::VecDeque::from(pending_msgs);
+            loop {
                 if closed_sig.load(Ordering::Acquire) {
                     break;
                 }
-                let WsMessage::Text(txt) = msg else {
-                    continue;
-                };
-                let Ok(val) = serde_json::from_str::<Value>(&txt) else {
-                    continue;
+                let val = if let Some(v) = buffered.pop_front() {
+                    v
+                } else {
+                    let Some(Ok(msg)) = ws_rx.next().await else {
+                        break;
+                    };
+                    let WsMessage::Text(txt) = msg else {
+                        continue;
+                    };
+                    let Ok(v) = serde_json::from_str::<Value>(&txt) else {
+                        continue;
+                    };
+                    v
                 };
                 let uid = val.get("uid").and_then(Value::as_str).unwrap_or("");
 
-                if val.get("serverHello").is_some() {
-                    let sh = &val["serverHello"];
-                    let ice = Self::parse_ice_servers(sh);
-                    if !ice.is_empty() {
-                        let c = RTCConfiguration {
-                            ice_servers: ice,
-                            ..Default::default()
-                        };
-                        let _ = sub_sig.set_configuration(c.clone()).await;
-                        let _ = pub_sig.set_configuration(c).await;
-                    }
-                    if !telemetry_started {
-                        if let Some(ep) = sh
-                            .pointer("/telemetryConfiguration/logEndpoint")
-                            .or_else(|| sh.pointer("/telemetryConfiguration/endpoint"))
-                            .or_else(|| sh.pointer("/telemetryConfiguration/url"))
-                            .and_then(Value::as_str)
-                        {
-                            if telemetry_endpoint_allowed(ep) {
-                                telemetry_started = true;
-                                let ep_owned = ep.to_owned();
-                                let interval_ms = sh
-                                    .pointer("/telemetryConfiguration/sendingInterval")
-                                    .and_then(Value::as_f64)
-                                    .unwrap_or(DEFAULT_TELEMETRY_INTERVAL.as_millis() as f64)
-                                    .clamp(1000.0, 300_000.0);
-                                let closed_t = Arc::clone(&closed_sig);
-                                let pid_t = peer_id.clone();
-                                let rid_t = room_id.clone();
-                                let name_t = name.clone();
-                                let ref_t = referer.clone();
-                                tokio::spawn(async move {
-                                    let client = build_http_client(&NetOptions::default());
-                                    let mut iv = tokio::time::interval(Duration::from_millis(
-                                        interval_ms as u64,
-                                    ));
-                                    let mut first = true;
-                                    while !closed_t.load(Ordering::Acquire) {
-                                        let ev = if first {
-                                            first = false;
-                                            "join"
-                                        } else {
-                                            "stats"
-                                        };
-                                        let ts = SystemTime::now()
-                                            .duration_since(UNIX_EPOCH)
-                                            .map(|d| d.as_millis() as u64)
-                                            .unwrap_or(0);
-                                        let mut req = client
-                                            .post(&ep_owned)
-                                            .header("X-Requested-With", "XMLHttpRequest")
-                                            .header(
-                                                "Client-Instance-Id",
-                                                Uuid::new_v4().to_string(),
-                                            )
-                                            .header("X-Telemost-Client-Version", "187.1.0")
-                                            .header("Idempotency-Key", Uuid::new_v4().to_string())
-                                            .json(&json!({
-                                                "event": ev,
-                                                "timestamp": ts,
-                                                "peerId": pid_t,
-                                                "roomId": rid_t,
-                                                "displayName": name_t,
-                                                "implementation": "browser",
-                                            }));
-                                        if !ref_t.is_empty() {
-                                            req = req.header("Referer", &ref_t);
-                                        }
-                                        let _ = req.send().await;
-                                        iv.tick().await;
-                                    }
-                                });
-                            }
-                        }
-                    }
-                    if !uid.is_empty() {
-                        Self::send_json(
-                            &tx_sig,
-                            &json!({ "uid": uid, "ack": { "status": { "code": "OK" } } }),
-                        );
-                    }
+                if val.get("serverHello").is_some() && !uid.is_empty() {
+                    Self::send_json(
+                        &tx_sig,
+                        &json!({ "uid": uid, "ack": { "status": { "code": "OK" } } }),
+                    );
                 }
 
                 if val.get("ping").is_some() {
@@ -738,7 +861,7 @@ impl EngineSession for GoolomSession {
             notify_sig.notify_waiters();
         });
 
-        self.tasks.lock().extend([write_h, read_h]);
+        self.tasks.lock().push(read_h);
 
         // Wait up to 25s for subscriber or publisher PC to connect.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
@@ -998,5 +1121,78 @@ mod tests {
                 .kind(),
             io::ErrorKind::NotConnected
         );
+    }
+
+    #[tokio::test]
+    async fn parse_ice_servers_synthesizes_turns_443_and_populates_pc_config() {
+        let server_hello = json!({
+            "rtcConfiguration": {
+                "iceServers": [
+                    {
+                        "urls": [
+                            "turn:turn.tel.yandex.net:443?transport=tcp",
+                            "turn:turn.tel.yandex.net:443?transport=udp"
+                        ],
+                        "username": "u-yandex",
+                        "credential": "p-yandex"
+                    },
+                    {
+                        "urls": "stun:stun.rtc.yandex.net:3478"
+                    },
+                    {
+                        "urls": [
+                            "turns:already.yandex.net:443?transport=tcp",
+                            "turn:already.yandex.net:443?transport=tcp"
+                        ],
+                        "username": "u-dup",
+                        "credential": "p-dup"
+                    }
+                ]
+            }
+        });
+
+        let servers = GoolomSession::parse_ice_servers(&server_hello);
+        assert_eq!(servers.len(), 3);
+        // Synthesized `turns:` must be prepended ahead of plain `turn:` with matching credentials.
+        assert_eq!(
+            servers[0].urls[0],
+            "turns:turn.tel.yandex.net:443?transport=tcp"
+        );
+        assert!(servers[0]
+            .urls
+            .iter()
+            .any(|u| u == "turn:turn.tel.yandex.net:443?transport=tcp"));
+        assert!(servers[0]
+            .urls
+            .iter()
+            .any(|u| u == "turn:turn.tel.yandex.net:443?transport=udp"));
+        assert_eq!(servers[0].username, "u-yandex");
+        assert_eq!(servers[0].credential, "p-yandex");
+
+        // Single-string `"urls"` is supported.
+        assert_eq!(servers[1].urls, vec!["stun:stun.rtc.yandex.net:3478"]);
+
+        // Already-present `turns:` is not duplicated.
+        let dup_turns = servers[2]
+            .urls
+            .iter()
+            .filter(|u| u.starts_with("turns:"))
+            .count();
+        assert_eq!(dup_turns, 1);
+
+        // Passing `build_rtc_configuration` into `new_peer_connection` populates ICE servers
+        // BEFORE `RTCIceGatherer::new()` snapshots `validated_servers` (Bug A regression check).
+        let api = GoolomSession::build_api().await.expect("build_api");
+        let cfg = GoolomSession::build_rtc_configuration(&server_hello, true);
+        assert_eq!(cfg.ice_transport_policy, RTCIceTransportPolicy::Relay);
+        let pc = api.new_peer_connection(cfg).await.expect("new_pc");
+        let applied = pc.get_configuration().await;
+        assert_eq!(applied.ice_transport_policy, RTCIceTransportPolicy::Relay);
+        assert_eq!(applied.ice_servers.len(), 3);
+        assert_eq!(
+            applied.ice_servers[0].urls[0],
+            "turns:turn.tel.yandex.net:443?transport=tcp"
+        );
+        let _ = pc.close().await;
     }
 }

@@ -5,10 +5,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tamizdat_vks::beacon_dns::{
-    build_a_query, build_txt_query, build_txt_response, decode_answer_spec, decode_qname,
-    login_required_providers, parse_txt_answer_all, run_beacon_dns, send_wake, send_wake_provider,
+    build_a_query, build_txt_query, build_txt_response, clear_login_required_provider,
+    decode_answer_spec, decode_qname, login_required_providers, parse_txt_answer_all,
+    run_beacon_dns, send_wake, send_wake_provider,
 };
 use tamizdat_vks::credstore::CredStore;
+use tamizdat_vks::roomfactory::RoomCreateError;
 use tamizdat_vks::server::ServerHooks;
 use tamizdat_vks::telemost_rooms::TelemostPool;
 use tamizdat_vks::watch::{match_provider_key, provider_wake_key, room_wake_key, WatchServer};
@@ -30,13 +32,22 @@ fn beacon_qname_roundtrip() {
 
 #[test]
 fn wake_keys_are_deterministic_and_user_bound() {
-    let a = room_wake_key(TEST_SHORT_ID, "wbstream", "stab_gw");
-    let b = room_wake_key(TEST_SHORT_ID, "wbstream", "stab_gw");
+    let a = room_wake_key(TEST_SHORT_ID, "telemost", "https://telemost.yandex.ru/j/room1");
+    let b = room_wake_key(TEST_SHORT_ID, "telemost", "https://telemost.yandex.ru/j/room1");
     assert_eq!(a, b);
     assert_eq!(a.len(), 24);
-    assert_ne!(room_wake_key(OTHER_SHORT_ID, "wbstream", "stab_gw"), a);
-    assert_ne!(room_wake_key(TEST_SHORT_ID, "wbstream", "other"), a);
-    assert_ne!(room_wake_key(TEST_SHORT_ID, "jazz", "stab_gw"), a);
+    assert_ne!(
+        room_wake_key(OTHER_SHORT_ID, "telemost", "https://telemost.yandex.ru/j/room1"),
+        a
+    );
+    assert_ne!(
+        room_wake_key(TEST_SHORT_ID, "telemost", "https://telemost.yandex.ru/j/room2"),
+        a
+    );
+    assert_ne!(
+        room_wake_key(TEST_SHORT_ID, "builtin", "https://telemost.yandex.ru/j/room1"),
+        a
+    );
 
     let p = provider_wake_key(TEST_SHORT_ID, "telemost");
     assert_eq!(p.len(), 24);
@@ -55,11 +66,11 @@ fn txt_answer_is_encrypted_and_authenticated_per_user() {
         TEST_SHORT_ID,
         nonce,
         "telemost:https://telemost.yandex.ru/j/xyz",
-        &["login=mts".to_owned()],
+        &["login=telemost".to_owned()],
     );
     let all = parse_txt_answer_all(&resp).expect("parse txt");
     assert_eq!(all.len(), 2);
-    assert_eq!(all[1], "login=mts");
+    assert_eq!(all[1], "login=telemost");
     assert!(!all[0].contains("telemost:"));
     assert_eq!(
         decode_answer_spec(TEST_SHORT_ID, nonce, &all[0]).as_deref(),
@@ -75,14 +86,14 @@ fn txt_answer_is_encrypted_and_authenticated_per_user() {
         TEST_SHORT_ID,
         nonce,
         "",
-        &["login=telemost,mts".to_owned()],
+        &["login=telemost".to_owned()],
     );
     let empty_all = parse_txt_answer_all(&empty_resp).expect("parse empty txt");
     assert_eq!(
         decode_answer_spec(TEST_SHORT_ID, nonce, &empty_all[0]).as_deref(),
         Some("")
     );
-    assert_eq!(empty_all[1], "login=telemost,mts");
+    assert_eq!(empty_all[1], "login=telemost");
 }
 
 #[tokio::test]
@@ -92,9 +103,10 @@ async fn live_beacon_dns_wakes_armed_room_and_advertises_empty_telemost_login_fl
     let addr = probe.local_addr().expect("addr").to_string();
     drop(probe);
 
+    let room_url = "https://telemost.yandex.ru/j/13704628620010";
     let cfg = VksConfig {
-        provider: "wbstream".to_owned(),
-        room_url: "stab_gw".to_owned(),
+        provider: "telemost".to_owned(),
+        room_url: room_url.to_owned(),
         ..Default::default()
     };
     let watch_srv = WatchServer::new(vec![cfg], ServerHooks::default(), Duration::from_secs(30));
@@ -106,7 +118,7 @@ async fn live_beacon_dns_wakes_armed_room_and_advertises_empty_telemost_login_fl
         })
     }));
 
-    // Commit 9f20cd1: configured empty Telemost cookie file must advertise login=telemost
+    // Configured empty Telemost cookie file must advertise login=telemost
     let tmp = tempfile::tempdir().expect("tempdir");
     let empty_tm = tmp.path().join("yandex_cookies.txt");
     std::fs::write(&empty_tm, "").expect("write empty file");
@@ -123,13 +135,17 @@ async fn live_beacon_dns_wakes_armed_room_and_advertises_empty_telemost_login_fl
     };
     tokio::time::sleep(Duration::from_millis(100)).await;
 
-    // 1. Provider beacon with valid shortID assigns wbstream:stab_gw and carries login=telemost flag
-    let (spec, flags) = send_wake_provider(&addr, "w.example.com", "wbstream", TEST_SHORT_ID)
+    // 1. Provider beacon with valid shortID assigns telemost armed room and carries login=telemost flag
+    let (spec, flags) = send_wake_provider(&addr, "w.example.com", "telemost", TEST_SHORT_ID)
         .await
         .expect("valid provider beacon");
-    assert_eq!(spec, "wbstream:stab_gw");
+    assert_eq!(spec, format!("telemost:{room_url}"));
     assert_eq!(flags, vec!["login=telemost".to_owned()]);
     assert_eq!(login_required_providers(), vec!["telemost".to_owned()]);
+
+    // Clear client-side login_required cache immediately after credential upload
+    clear_login_required_provider("telemost");
+    assert!(login_required_providers().is_empty());
 
     // Wait for room to become active
     for _ in 0..20 {
@@ -141,11 +157,11 @@ async fn live_beacon_dns_wakes_armed_room_and_advertises_empty_telemost_login_fl
     assert_eq!(watch_srv.active_rooms(), 1);
 
     // 2. Provider beacon with unknown shortID is rejected (no TXT answer)
-    let bad = send_wake_provider(&addr, "w.example.com", "wbstream", OTHER_SHORT_ID).await;
+    let bad = send_wake_provider(&addr, "w.example.com", "telemost", OTHER_SHORT_ID).await;
     assert!(bad.is_err(), "unknown shortid must be rejected");
 
     // 3. Armed-room A query wake
-    let rk = room_wake_key(TEST_SHORT_ID, "wbstream", "stab_gw");
+    let rk = room_wake_key(TEST_SHORT_ID, "telemost", room_url);
     send_wake(&addr, "w.example.com", TEST_SHORT_ID, &rk)
         .await
         .expect("send_wake");
@@ -156,7 +172,7 @@ async fn live_beacon_dns_wakes_armed_room_and_advertises_empty_telemost_login_fl
 }
 
 #[tokio::test]
-async fn watch_server_telemost_pool_reuse_and_max_rooms_cap() {
+async fn watch_server_telemost_pool_reuse_max_rooms_cap_and_login_required_fallback() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let pool_file = tmp.path().join("tm-pool.txt");
     let pool = Arc::new(TelemostPool::new(Some(&pool_file)));
@@ -164,15 +180,19 @@ async fn watch_server_telemost_pool_reuse_and_max_rooms_cap() {
 
     let watch_srv = WatchServer::new(Vec::new(), ServerHooks::default(), Duration::from_secs(30));
     watch_srv.set_telemost_pool(Arc::clone(&pool));
-    watch_srv.set_max_rooms(1);
+    watch_srv.set_max_rooms(2);
     watch_srv.set_native_serve(Arc::new(|_cfg, mut stop_rx| {
         Box::pin(async move {
             let _ = stop_rx.changed().await;
             Ok(())
         })
     }));
+    // Simulate expired Yandex cookies during dynamic room creation.
+    watch_srv.set_creator(Arc::new(|_provider| {
+        Box::pin(async { Err(RoomCreateError::LoginRequired("expired".to_owned())) })
+    }));
 
-    // First assignment wakes the idle pool room
+    // First assignment wakes the idle 45-day pool room.
     let first = watch_srv
         .assign_room("telemost")
         .await
@@ -185,16 +205,18 @@ async fn watch_server_telemost_pool_reuse_and_max_rooms_cap() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
-    // At cap=1, Telemost shares the busy pool room instead of creating a new one
+    // Even below cap=2, when dynamic room creation fails with LoginRequired,
+    // Telemost falls back to sharing the active 45-day pooled room instead of failing!
     let second = watch_srv
         .assign_room("telemost")
         .await
-        .expect("share busy telemost at cap");
+        .expect("share busy telemost when cookies expired");
     assert_eq!(second.room_url, "https://telemost.yandex.ru/j/pool-room-1");
     assert_eq!(watch_srv.active_rooms(), 1);
 
-    // At cap=1, another provider fails over cleanly
-    let cap_err = watch_srv.assign_room("jazz").await;
+    // At cap=1, another unknown provider fails cleanly.
+    watch_srv.set_max_rooms(1);
+    let cap_err = watch_srv.assign_room("unknown").await;
     assert!(cap_err.is_err());
 
     watch_srv.shutdown_all();

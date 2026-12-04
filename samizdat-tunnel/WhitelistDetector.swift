@@ -200,6 +200,7 @@ final class WhitelistDetector {
         }
         let pathSelection = WhitelistProbeEngine.pathSelection(pathProvider())
         let iface = pathSelection.interfaceIndex
+        let nwIface = pathSelection.interface
         log("info: detector ping start active=\(WhitelistStatusStore.activeEndpoint.rawValue) status=\(WhitelistStatusStore.current.rawValue) bootstrap=\(bootstrapDone) pending=\(pendingTarget?.rawValue ?? "none") path={\(pathSelection.summary)} blocked=\(foreignTargets) allowed=\(domesticTargets)")
         if iface == nil {
             log("info: detector probe uses NECP/default route (no unambiguous physical interface)")
@@ -208,7 +209,11 @@ final class WhitelistDetector {
         probeGeneration += 1
         let gen = probeGeneration
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            let result = WhitelistProbeEngine.run(interfaceIndex: iface)
+            let result = WhitelistProbeEngine.run(
+                interfaceIndex: iface,
+                interface: nwIface,
+                allowDefaultRouteFallback: false
+            )
             self?.queue.async { [weak self] in
                 guard let self else { return }
                 guard !self.stopped, gen == self.probeGeneration else { return }

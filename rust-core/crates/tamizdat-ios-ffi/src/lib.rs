@@ -303,32 +303,6 @@ pub unsafe extern "C" fn tamizdat_ios_start_vks_native(
     })
 }
 
-/// Starts legacy OLC VKS failover ladder.
-///
-/// # Safety
-/// All string pointers must be NULL or valid NUL-terminated UTF-8 C strings.
-#[no_mangle]
-pub unsafe extern "C" fn tamizdat_ios_start_vks_olc(
-    specs: *const c_char,
-    short_id_hex: *const c_char,
-    wake_dns: *const c_char,
-    wake_zone: *const c_char,
-    listen_port: u16,
-) -> *mut c_char {
-    catch_unwind(AssertUnwindSafe(|| {
-        into_c_string(global_runtime().start_vks_olc(
-            cstr_to_str(specs),
-            cstr_to_str(short_id_hex),
-            cstr_to_str(wake_dns),
-            cstr_to_str(wake_zone),
-            listen_port,
-        ))
-    }))
-    .unwrap_or_else(|_| {
-        into_c_string(r#"{"status":"error","error":"panic in start_vks_olc"}"#.to_string())
-    })
-}
-
 #[no_mangle]
 pub extern "C" fn tamizdat_ios_stop_vks() -> *mut c_char {
     catch_unwind(|| into_c_string(global_runtime().stop_vks()))

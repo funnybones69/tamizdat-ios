@@ -34,22 +34,19 @@ impl UpstreamMode {
 /// Optional VKS transport configuration nested inside [`TunnelStartConfig`].
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct VksStartConfig {
-    /// `"native"` (default) or `"olc"`.
+    /// Native Telemost mode (`"native"`, default).
     #[serde(default)]
     pub mode: String,
-    /// Comma-separated `provider:room` ladder specs.
+    /// Comma-separated `telemost:https://telemost.yandex.ru/j/<id>` specs.
     #[serde(default)]
     pub specs: String,
-    /// 16-hex master short ID used for wake beacons and native/OLC auth.
+    /// 16-hex master short ID used for wake beacons and native auth.
     #[serde(default)]
     pub short_id_hex: String,
     #[serde(default)]
     pub wake_dns: String,
     #[serde(default)]
     pub wake_zone: String,
-    /// Loopback SOCKS5 port for OLC mode (`0` picks an ephemeral loopback port).
-    #[serde(default)]
-    pub listen_port: u16,
 }
 
 /// JSON configuration accepted by `tamizdat_ios_start_tunnel` and `tamizdat_ios_rewire`.

@@ -28,16 +28,6 @@ pub fn build_http_client(opts: &NetOptions) -> reqwest::Client {
     builder.build().unwrap_or_else(|_| reqwest::Client::new())
 }
 
-/// Builds a cookie-enabled `reqwest::Client` (used by MTS guest/account flows).
-pub fn build_cookie_http_client(timeout: Duration) -> reqwest::Client {
-    reqwest::Client::builder()
-        .cookie_store(true)
-        .timeout(timeout)
-        .connect_timeout(Duration::from_secs(10))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
-}
-
 /// Returns `true` if `ip` is loopback, private, link-local, or otherwise non-public
 /// (SSRF guard for UDP/TCP egress in OLC server).
 pub fn is_private_or_loopback(ip: IpAddr) -> bool {

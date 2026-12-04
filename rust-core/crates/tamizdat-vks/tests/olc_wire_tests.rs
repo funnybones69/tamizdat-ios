@@ -1,9 +1,10 @@
 //! OLC wire-protocol parity tests: crypto, handshake, control, smux v1/v2, udpwire,
-//! vp8channel (incl. commit `e5ee5c2` wall-clock RTP), seichannel (incl. commit `b4eb6d5`
-//! targeted discovery), videochannel, jazz/livekit/jitsi codecs, names, and mobile FFI.
+//! vp8channel (incl. commit `e5ee5c2` wall-clock RTP), OLVC framing, names, mobile FFI,
+//! and vendored `webrtc-ice` RFC 5766/4571 TURN-over-TCP framing (`StunTcpConn`).
 
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -16,11 +17,6 @@ use tamizdat_vks::names;
 use tamizdat_vks::olc::control::{run_control, ControlConfig};
 use tamizdat_vks::olc::crypto::{CryptoError, KeySet, Role, WIRE_OVERHEAD};
 use tamizdat_vks::olc::engine::builtin::open_loopback_session;
-use tamizdat_vks::olc::engine::jazz::{decode_data_packet, encode_data_packet, JazzEpochState};
-use tamizdat_vks::olc::engine::jitsi::{decode_endpoint_message, encode_endpoint_message};
-use tamizdat_vks::olc::engine::livekit::{
-    decode_lk_data_packet, encode_lk_data_packet, DATA_PUBLISH_TOPIC,
-};
 use tamizdat_vks::olc::engine::EngineConfig;
 use tamizdat_vks::olc::handshake::{client_handshake, server_handshake};
 use tamizdat_vks::olc::smux::{SmuxConfig, SmuxFrame, SmuxSession, CMD_PSH, CMD_SYN};
@@ -28,11 +24,6 @@ use tamizdat_vks::olc::transport::common::{
     binding_token, decode_frame, encode_ack, encode_data, encode_hello, OlvcDataHeader,
     ROLE_CLIENT, ROLE_SERVER,
 };
-use tamizdat_vks::olc::transport::seichannel::{
-    self, build_epoch_header as sei_hdr, build_video_access_unit, extract_video_payloads,
-    parse_epoch_header as sei_parse_hdr, SeiTransport,
-};
-use tamizdat_vks::olc::transport::videochannel::{decode_visual_grid, encode_visual_grid};
 use tamizdat_vks::olc::transport::vp8channel::{
     build_epoch_header as vp8_hdr, encode_datagram_frame, mark_interframe_if_data,
     parse_epoch_header as vp8_parse_hdr, split_datagram_payload, RtpClock, EPOCH_HDR_LEN,
@@ -305,88 +296,9 @@ fn vp8channel_wire_interframe_and_wall_clock_rtp_commit_e5ee5c2() {
     assert_eq!(clock.ticks(), 270_000);
 }
 
-#[tokio::test]
-async fn seichannel_h264_sei_escaping_and_commit_b4eb6d5_targeted_discovery() {
-    // Test payload containing Annex-B start code emulation sequences (00 00 00 / 00 00 01 / 00 00 02 / 00 00 03)
-    let tricky = vec![
-        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x02, 0x00, 0x00, 0x03, 0xde, 0xad, 0xbe, 0xef,
-    ];
-    let au = build_video_access_unit(&tricky);
-    let extracted = extract_video_payloads(&au);
-    assert_eq!(extracted, vec![tricky]);
-
-    // Commit b4eb6d5: client with auto_confirm_targeted=true ignores broadcasts from other participants
-    // and binds ONLY when a frame arrives with dst == local_epoch.
-    let eng = open_loopback_session(EngineConfig {
-        url: "sei-b4eb6d5-test".to_owned(),
-        ..Default::default()
-    });
-    let tcfg = TransportConfig {
-        provider: "builtin".to_owned(),
-        room_url: "sei-b4eb6d5-test".to_owned(),
-        channel_id: "chan-mts".to_owned(),
-        options: TransportOptions::Sei(seichannel::Options {
-            auto_confirm_targeted: true,
-            ..Default::default()
-        }),
-        engine_override: Some(eng),
-        ..Default::default()
-    };
-    let tr_dyn = seichannel::new_transport(tcfg).await.expect("sei");
-    // Downcast not needed if we inspect peer_id via Transport API; construct directly via SeiTransport test helper
-    let tok = binding_token("chan-mts", "sei-b4eb6d5-test");
-    let local_ep = u32::from_str_radix(&tr_dyn.local_peer_id(), 16).expect("hex ep");
-
-    // Verify epoch header CRC helper
-    let hdr = sei_hdr(tok, 0x1234_5678, local_ep);
-    assert_eq!(sei_parse_hdr(&hdr), Some((tok, 0x1234_5678, local_ep)));
-
-    // Inject a broadcast frame (dst=0) from stranger 0x00001111 via loopback video sample -> must NOT bind!
-    let stranger_peer = open_loopback_session(EngineConfig {
-        url: "sei-b4eb6d5-test".to_owned(),
-        ..Default::default()
-    });
-    tr_dyn.connect().await.expect("connect");
-    stranger_peer.connect().await.expect("connect stranger");
-
-    let mut bcast = sei_hdr(tok, 0x0000_1111, 0).to_vec();
-    bcast.extend_from_slice(b"stranger-broadcast-kcp");
-    stranger_peer
-        .write_video_sample(
-            "video/H264",
-            &build_video_access_unit(&bcast),
-            Duration::from_millis(33),
-        )
-        .expect("write bcast");
-    // wait_for_peer must still time out because broadcast was ignored!
-    assert!(tr_dyn
-        .wait_for_peer(Duration::from_millis(40))
-        .await
-        .is_err());
-
-    // Now send a targeted frame (dst == local_ep) from server 0x00002222 -> MUST bind!
-    let mut targeted = sei_hdr(tok, 0x0000_2222, local_ep).to_vec();
-    targeted.extend_from_slice(b"server-targeted-kcp");
-    stranger_peer
-        .write_video_sample(
-            "video/H264",
-            &build_video_access_unit(&targeted),
-            Duration::from_millis(33),
-        )
-        .expect("write targeted");
-    tr_dyn
-        .wait_for_peer(Duration::from_millis(200))
-        .await
-        .expect("targeted frame must bind peer");
-
-    let _ = tr_dyn.close();
-    let _ = stranger_peer.close();
-    let _ = std::mem::size_of::<SeiTransport>();
-}
-
 #[test]
-fn videochannel_olvc_and_visual_grid_and_engine_codecs() {
-    let payload = b"hello visual videochannel";
+fn olvc_framing_names_and_mobile_ffi_lifecycle() {
+    let payload = b"hello olvc framing";
     let crc = crc32fast::hash(payload);
     let data_f = encode_data(
         &OlvcDataHeader {
@@ -410,42 +322,6 @@ fn videochannel_olvc_and_visual_grid_and_engine_codecs() {
     let hello_f = encode_hello(ROLE_CLIENT, 777);
     assert_eq!(decode_frame(&hello_f).expect("hello").binding, 777);
 
-    let grid = encode_visual_grid(320, 180, 8, payload).expect("encode grid");
-    assert_eq!(
-        decode_visual_grid(320, 180, 8, &grid).as_deref(),
-        Some(&payload[..])
-    );
-
-    // Jazz DataPacket & OLJ1 epoch framing
-    let jdp = encode_data_packet(b"jazz-payload");
-    assert_eq!(
-        decode_data_packet(&jdp).as_deref(),
-        Some(&b"jazz-payload"[..])
-    );
-    let j_srv = JazzEpochState::new(false);
-    let j_cli = JazzEpochState::new(true);
-    let f_c2s = j_cli.encode_frame(b"hello-srv", 0);
-    let (body, sender) = j_srv.accept(&f_c2s).expect("srv accept");
-    assert_eq!(body, b"hello-srv");
-    let f_s2c = j_srv.encode_frame(b"hello-cli", sender);
-    let (body2, _) = j_cli.accept(&f_s2c).expect("cli accept");
-    assert_eq!(body2, b"hello-cli");
-
-    // LiveKit protobuf DataPacket
-    let lk = encode_lk_data_packet(true, DATA_PUBLISH_TOPIC, b"lk-bytes", Some("peer-1"));
-    let (topic, _ident, pl) = decode_lk_data_packet(&lk).expect("decode lk");
-    assert_eq!(topic, DATA_PUBLISH_TOPIC);
-    assert_eq!(pl, b"lk-bytes");
-
-    // Jitsi EndpointMessage exact JSON key order (colibriClass before to before msgPayload)
-    let jmsg = encode_endpoint_message("ep-1", b"jvb-raw").expect("jitsi encode");
-    let i_cls = jmsg.find("\"colibriClass\"").expect("cls");
-    let i_to = jmsg.find("\"to\"").expect("to");
-    let i_pl = jmsg.find("\"msgPayload\"").expect("pl");
-    assert!(i_cls < i_to && i_to < i_pl);
-    let (_, raw) = decode_endpoint_message(&jmsg).expect("jitsi decode");
-    assert_eq!(raw, b"jvb-raw");
-
     // Names generator + Mobile FFI lifecycle
     for _ in 0..20 {
         assert!(!names::display_name().trim().is_empty());
@@ -460,6 +336,209 @@ fn videochannel_olvc_and_visual_grid_and_engine_codecs() {
         vks_runtime_free(rt);
         let _ = CString::new("ok").expect("cstr");
     }
+}
+
+#[tokio::test]
+async fn stun_tcp_conn_rfc4571_stun_and_channeldata_framing_roundtrip() {
+    use webrtc::ice::stun_tcp_conn::{dial_turn_tcp, padded_wire_len, StunTcpConn};
+    use webrtc::util::Conn as _;
+
+    // Helper: builds a minimal valid RFC 5389 STUN Binding Request with 4-byte aligned attrs.
+    let make_stun = |attr_len: usize| -> Vec<u8> {
+        assert_eq!(attr_len % 4, 0);
+        let mut msg = vec![0u8; 20 + attr_len];
+        msg[0] = 0x00;
+        msg[1] = 0x01; // Binding Request
+        msg[2..4].copy_from_slice(&(attr_len as u16).to_be_bytes());
+        msg[4..8].copy_from_slice(&[0x21, 0x12, 0xA4, 0x42]); // Magic cookie
+        for (i, b) in msg[8..20].iter_mut().enumerate() {
+            *b = 0xA0 + i as u8;
+        }
+        for (i, b) in msg[20..].iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(7);
+        }
+        msg
+    };
+    let make_channel_data = |chan: u16, payload_len: usize| -> Vec<u8> {
+        let mut pkt = Vec::with_capacity(4 + payload_len);
+        pkt.extend_from_slice(&chan.to_be_bytes());
+        pkt.extend_from_slice(&(payload_len as u16).to_be_bytes());
+        for i in 0..payload_len {
+            pkt.push((i as u8).wrapping_add(0x30));
+        }
+        pkt
+    };
+
+    // 1. Verify exact RFC 5766 §11.5 4-byte padding rule on ChannelData vs STUN.
+    assert_eq!(padded_wire_len(&make_stun(0)), 20);
+    assert_eq!(padded_wire_len(&make_stun(8)), 28);
+    assert_eq!(padded_wire_len(&make_channel_data(0x4000, 1)), 8);
+    assert_eq!(padded_wire_len(&make_channel_data(0x4000, 2)), 8);
+    assert_eq!(padded_wire_len(&make_channel_data(0x4000, 3)), 8);
+    assert_eq!(padded_wire_len(&make_channel_data(0x4000, 4)), 8);
+    assert_eq!(padded_wire_len(&make_channel_data(0x4000, 5)), 12);
+
+    // 2. Roundtrip mixed STUN + ChannelData (0, 1, 2, 3, 4, 5, 100 bytes) over tokio::io::duplex.
+    let (a_io, b_io) = tokio::io::duplex(16 * 1024);
+    let local: SocketAddr = "127.0.0.1:40001".parse().unwrap();
+    let remote: SocketAddr = "127.0.0.1:443".parse().unwrap();
+    let conn_a = StunTcpConn::new(a_io, local, remote);
+    let conn_b = StunTcpConn::new(b_io, remote, local);
+
+    let frames = vec![
+        make_stun(0),
+        make_channel_data(0x4000, 1),
+        make_channel_data(0x4001, 2),
+        make_channel_data(0x4002, 3),
+        make_channel_data(0x4003, 4),
+        make_channel_data(0x4004, 5),
+        make_stun(12),
+        make_channel_data(0x4005, 100),
+        make_channel_data(0x4006, 0),
+    ];
+
+    for f in &frames {
+        let sent = conn_a.send(f).await.expect("duplex send");
+        assert_eq!(sent, f.len());
+    }
+    let mut rx = vec![0u8; 2048];
+    for expected in &frames {
+        let (n, peer) = conn_b.recv_from(&mut rx).await.expect("duplex recv_from");
+        assert_eq!(peer, local);
+        assert_eq!(&rx[..n], expected.as_slice());
+    }
+    let _ = conn_a.close().await;
+    let _ = conn_b.close().await;
+
+    // 3. Roundtrip over live loopback TCP via `dial_turn_tcp`.
+    let ln = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("tcp bind");
+    let srv_addr = ln.local_addr().expect("srv addr");
+    let srv_task = tokio::spawn(async move {
+        let (stream, peer) = ln.accept().await.expect("accept");
+        let srv_conn = StunTcpConn::new(stream, srv_addr, peer);
+        let mut buf = vec![0u8; 2048];
+        for _ in 0..3 {
+            let (n, _) = srv_conn.recv_from(&mut buf).await.expect("srv recv");
+            srv_conn.send(&buf[..n]).await.expect("srv echo");
+        }
+    });
+
+    let cli_conn = dial_turn_tcp(srv_addr, Duration::from_secs(3))
+        .await
+        .expect("dial_turn_tcp");
+    let tcp_frames = [
+        make_stun(4),
+        make_channel_data(0x4010, 3),
+        make_channel_data(0x4011, 37),
+    ];
+    for expected in &tcp_frames {
+        cli_conn
+            .send_to(expected, srv_addr)
+            .await
+            .expect("tcp send_to");
+        let (n, from) = cli_conn.recv_from(&mut rx).await.expect("tcp recv_from");
+        assert_eq!(from, srv_addr);
+        assert_eq!(&rx[..n], expected.as_slice());
+    }
+    let _ = cli_conn.close().await;
+    srv_task.await.expect("srv task");
+}
+
+#[tokio::test]
+async fn ice_gatherer_tcp4_only_skips_udp_turn_and_udp_host_candidates() {
+    use webrtc::ice::agent::agent_config::AgentConfig;
+    use webrtc::ice::agent::Agent;
+    use webrtc::ice::network_type::NetworkType;
+    use webrtc::ice::url::Url as IceUrl;
+
+    // Bind a UDP socket (for the UDP TURN URL that MUST be skipped) and a TCP listener
+    // (for the TCP TURN URL that MUST be dialed) on loopback.
+    let udp_sock = tokio::net::UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("bind udp");
+    let udp_addr = udp_sock.local_addr().expect("udp addr");
+    let udp_hits = Arc::new(AtomicUsize::new(0));
+    let udp_hits_task = Arc::clone(&udp_hits);
+    let udp_task = tokio::spawn(async move {
+        let mut buf = [0u8; 1500];
+        while udp_sock.recv_from(&mut buf).await.is_ok() {
+            udp_hits_task.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+
+    let tcp_ln = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind tcp");
+    let tcp_addr = tcp_ln.local_addr().expect("tcp addr");
+    let tcp_hits = Arc::new(AtomicUsize::new(0));
+    let tcp_hits_task = Arc::clone(&tcp_hits);
+    let tcp_task = tokio::spawn(async move {
+        if let Ok((mut s, _)) = tcp_ln.accept().await {
+            tcp_hits_task.fetch_add(1, Ordering::Relaxed);
+            // Close cleanly after observing the TCP TURN dial so gather completes quickly.
+            let _ = s.shutdown().await;
+        }
+    });
+
+    let mut udp_turn =
+        IceUrl::parse_url(&format!("turn:{udp_addr}?transport=udp")).expect("parse udp url");
+    udp_turn.username = "u".to_owned();
+    udp_turn.password = "p".to_owned();
+
+    let mut tcp_turn =
+        IceUrl::parse_url(&format!("turn:{tcp_addr}?transport=tcp")).expect("parse tcp url");
+    tcp_turn.username = "u".to_owned();
+    tcp_turn.password = "p".to_owned();
+
+    let agent = Arc::new(
+        Agent::new(AgentConfig {
+            network_types: vec![NetworkType::Tcp4],
+            urls: vec![udp_turn, tcp_turn],
+            ..Default::default()
+        })
+        .await
+        .expect("ice agent"),
+    );
+
+    let done = Arc::new(tokio::sync::Notify::new());
+    let done_cb = Arc::clone(&done);
+    let seen_cands = Arc::new(AtomicUsize::new(0));
+    let seen_cb = Arc::clone(&seen_cands);
+    agent.on_candidate(Box::new(move |cand| {
+        if cand.is_some() {
+            seen_cb.fetch_add(1, Ordering::Relaxed);
+        } else {
+            done_cb.notify_one();
+        }
+        Box::pin(async {})
+    }));
+
+    agent.gather_candidates().expect("gather_candidates");
+    tokio::time::timeout(Duration::from_secs(5), done.notified())
+        .await
+        .expect("Tcp4-only gather must finish quickly without UDP RTO stall");
+
+    assert_eq!(
+        udp_hits.load(Ordering::Relaxed),
+        0,
+        "Tcp4-only gather must NOT send any UDP packets to UDP TURN URL"
+    );
+    assert_eq!(
+        seen_cands.load(Ordering::Relaxed),
+        0,
+        "Tcp4-only gather must NOT emit UDP host candidates"
+    );
+    assert_eq!(
+        tcp_hits.load(Ordering::Relaxed),
+        1,
+        "Tcp4-only gather must still dial TCP TURN URL"
+    );
+
+    let _ = agent.close().await;
+    udp_task.abort();
+    tcp_task.abort();
 }
 
 #[tokio::test]

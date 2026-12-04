@@ -12,10 +12,10 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
-use crate::telemost_rooms::mts_get_login_data;
+use crate::telemost_rooms::{yandex_refresh_cookies, ProviderCredError};
 
 pub fn valid_cred_provider(provider: &str) -> bool {
-    matches!(provider, "telemost" | "mts")
+    provider == "telemost"
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -48,7 +48,7 @@ impl CredStore {
     /// Accepts both raw `Cookie:` header text and the persisted JSON envelope.
     pub fn load_file(&self, provider: &str, path: impl AsRef<Path>) -> anyhow::Result<()> {
         if !valid_cred_provider(provider) {
-            anyhow::bail!("credstore: unknown provider {provider:?} (want telemost or mts)");
+            anyhow::bail!("credstore: unknown provider {provider:?} (want telemost)");
         }
         let path_ref = path.as_ref();
         if path_ref.as_os_str().is_empty() {
@@ -327,51 +327,46 @@ pub fn merge_cookie_header(
     (rendered, expires)
 }
 
-/// Reports whether the stored MTS `access` cookie is missing, expired, or has unknown age.
-pub fn mts_access_stale(store: &CredStore) -> bool {
-    if store.cookie_header("mts").is_empty() {
-        return true;
-    }
-    match store.cookie_expiry("mts", "access") {
-        Some(exp) => exp <= SystemTime::now(),
-        None => true,
-    }
-}
-
-/// Runs one MTS `GetLoginData` rotation pass and merges any returned `Set-Cookie` headers.
-pub async fn refresh_mts_cookies(store: &CredStore, url_override: Option<&str>) {
-    let header = store.cookie_header("mts");
+/// Runs one headless Yandex Passport cookie rotation pass (`GET passport.yandex.ru/auth/update`)
+/// and merges any returned `Set-Cookie` headers (`Session_id`, `sessionid2`, `sessar`).
+pub async fn refresh_telemost_cookies(store: &CredStore, url_override: Option<&str>) {
+    let header = store.cookie_header("telemost");
     if header.is_empty() {
-        store.set_login_required("mts", true);
+        store.set_login_required("telemost", true);
         return;
     }
-    match mts_get_login_data(&header, url_override).await {
+    match yandex_refresh_cookies(&header, url_override).await {
         Ok(set_cookies) => {
-            if let Err(e) = store.merge_cookies("mts", &set_cookies) {
-                tracing::warn!("vks mts refresh: merged but persist failed: {e}");
+            if set_cookies.is_empty() {
+                store.set_login_required("telemost", false);
+                tracing::info!("vks telemost refresh: session validated (no cookie rotation)");
+            } else if let Err(e) = store.merge_cookies("telemost", &set_cookies) {
+                tracing::warn!("vks telemost refresh: merged but persist failed: {e}");
             } else {
                 tracing::info!(
-                    "vks mts refresh: session validated ({} set-cookie values merged)",
+                    "vks telemost refresh: session validated ({} set-cookie values merged)",
                     set_cookies.len()
                 );
             }
         }
-        Err(e) => {
-            tracing::warn!("vks mts refresh: {e} — marking login required");
-            store.set_login_required("mts", true);
+        Err(ProviderCredError::LoginRequired(msg)) => {
+            tracing::warn!("vks telemost refresh: {msg} — marking login required");
+            store.set_login_required("telemost", true);
+        }
+        Err(ProviderCredError::Other(msg)) => {
+            tracing::warn!("vks telemost refresh: transient error: {msg}");
         }
     }
 }
 
-/// Launches the 24-hour MTS background auto-refresher (plus immediate startup staleness check).
-pub fn start_mts_refresher(
+/// Launches the 24-hour headless Telemost/Yandex background cookie refresher
+/// (plus immediate startup validation pass).
+pub fn start_telemost_refresher(
     store: Arc<CredStore>,
     mut shutdown: watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        if mts_access_stale(&store) {
-            refresh_mts_cookies(&store, None).await;
-        }
+        refresh_telemost_cookies(&store, None).await;
         let mut iv = tokio::time::interval(Duration::from_secs(24 * 3600));
         iv.tick().await;
         loop {
@@ -382,7 +377,7 @@ pub fn start_mts_refresher(
                     }
                 }
                 _ = iv.tick() => {
-                    refresh_mts_cookies(&store, None).await;
+                    refresh_telemost_cookies(&store, None).await;
                 }
             }
         }

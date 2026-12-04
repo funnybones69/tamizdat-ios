@@ -1,5 +1,5 @@
-//! Telemost room creation, reusable `TelemostPool`, and MTS `GetLoginData` session validation
-//! (`internal/vks/telemost_rooms.go` + commit `691b321`).
+//! Telemost room creation, room liveness probe, reusable `TelemostPool`, and
+//! headless Yandex Passport session refresh (`GET passport.yandex.ru/auth/update`).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -11,11 +11,12 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use crate::credstore::{set_cookie_name, write_file_atomic_0600};
+use crate::olc::auth::{TELEMOST_DEFAULT_API_URL, TELEMOST_ROOM_PREFIX};
 
-pub const DEFAULT_MTS_GET_LOGIN_DATA_URL: &str =
-    "https://gw.mts-link.ru/accountUcaas/AccountUcaas.GetLoginData";
 pub const DEFAULT_TELEMOST_CONFERENCES_URL: &str =
     "https://cloud-api.yandex.ru/telemost_front/v2/telemost/conferences?next_gen_media_platform_allowed=true";
+pub const DEFAULT_YANDEX_AUTH_UPDATE_URL: &str =
+    "https://passport.yandex.ru/auth/update?retpath=https%3A%2F%2Ftelemost.yandex.ru%2F";
 
 #[derive(Debug, Error)]
 pub enum ProviderCredError {
@@ -23,104 +24,6 @@ pub enum ProviderCredError {
     LoginRequired(String),
     #[error("{0}")]
     Other(String),
-}
-
-pub fn mts_login_headers(cookie_header: &str) -> [(&'static str, String); 9] {
-    [
-        ("Cookie", cookie_header.to_owned()),
-        ("Referer", "https://my.mts-link.ru/".to_owned()),
-        ("x-platform", "Web".to_owned()),
-        ("x-user-id", "180602801".to_owned()),
-        (
-            "x-device-id",
-            r#""9e89d185-39da-438d-9f3f-d2273aac5ef7""#.to_owned(),
-        ),
-        ("x-device", "Chrome 153.0.0.0".to_owned()),
-        ("x-app-version", "3.9.206".to_owned()),
-        ("x-os", "Windows 10.0".to_owned()),
-        (
-            "User-Agent",
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/153.0.0.0 Safari/537.36".to_owned(),
-        ),
-    ]
-}
-
-/// Validates an MTS Link account session via `AccountUcaas.GetLoginData` and returns any
-/// `Set-Cookie` updates.
-///
-/// Commit `691b321` parity: accepts EITHER rotating `access`+`refresh` `Set-Cookie` headers
-/// OR a non-rotating `200 OK` JSON response `{"type":"LoginData","value":{"userId":"<non-empty>"}}`.
-pub async fn mts_get_login_data(
-    cookie_header: &str,
-    url_override: Option<&str>,
-) -> anyhow::Result<Vec<String>> {
-    let endpoint = url_override.unwrap_or(DEFAULT_MTS_GET_LOGIN_DATA_URL);
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .build()?;
-    let mut req = client
-        .post(endpoint)
-        .header("Content-Type", "application/json")
-        .body("{}");
-    for (k, v) in mts_login_headers(cookie_header) {
-        req = req.header(k, v);
-    }
-    let resp = req.send().await?;
-    let status = resp.status();
-    let set_cookies: Vec<String> = resp
-        .headers()
-        .get_all(http::header::SET_COOKIE)
-        .iter()
-        .filter_map(|v| v.to_str().ok().map(ToOwned::to_owned))
-        .collect();
-    let body = resp.bytes().await?;
-    if status != http::StatusCode::OK {
-        anyhow::bail!("GetLoginData: status {}", status.as_u16());
-    }
-
-    let mut got_access = false;
-    let mut got_refresh = false;
-    for sc in &set_cookies {
-        if let Some(name) = set_cookie_name(sc) {
-            if name == "access" {
-                got_access = true;
-            } else if name == "refresh" {
-                got_refresh = true;
-            }
-        }
-    }
-
-    if !got_access || !got_refresh {
-        #[derive(Deserialize)]
-        struct LoginVal {
-            #[serde(rename = "userId", default)]
-            user_id: String,
-        }
-        #[derive(Deserialize)]
-        struct LoginEnv {
-            #[serde(rename = "type", default)]
-            typ: String,
-            #[serde(default)]
-            value: Option<LoginVal>,
-        }
-        let parsed = serde_json::from_slice::<LoginEnv>(&body).ok();
-        let valid_login = parsed
-            .as_ref()
-            .map(|l| {
-                l.typ == "LoginData"
-                    && l.value
-                        .as_ref()
-                        .map(|v| !v.user_id.is_empty())
-                        .unwrap_or(false)
-            })
-            .unwrap_or(false);
-        if !valid_login {
-            anyhow::bail!(
-                "GetLoginData: 200 without authenticated LoginData or access/refresh rotation"
-            );
-        }
-    }
-    Ok(set_cookies)
 }
 
 /// Extracts the Yandex account UID from the `Session_id` cookie (`|<uid>.<suffix>` or `|<uid>`).
@@ -142,6 +45,150 @@ pub fn telemost_uid_from_cookie(cookie_header: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Evaluates a `GET passport.yandex.ru/auth/update` response (status, `Location`, `Set-Cookie`)
+/// to decide whether Yandex rotated cookies headlessly or redirected to interactive login.
+pub fn classify_yandex_refresh_response(
+    status: u16,
+    location: Option<&str>,
+    set_cookies: Vec<String>,
+) -> Result<Vec<String>, ProviderCredError> {
+    if status == 401 || status == 403 {
+        return Err(ProviderCredError::LoginRequired(format!(
+            "yandex auth/update: status {status}"
+        )));
+    }
+    let has_session_rotation = set_cookies.iter().any(|sc| {
+        matches!(
+            set_cookie_name(sc),
+            Some("Session_id" | "sessionid2" | "sessar")
+        )
+    });
+    if (300..400).contains(&status) {
+        let loc = location.unwrap_or("").trim();
+        let loc_lower = loc.to_ascii_lowercase();
+        let is_login_redirect = loc_lower.contains("passport.yandex.")
+            && (loc_lower.contains("/auth")
+                || loc_lower.contains("/login")
+                || loc_lower.contains("/challenge")
+                || loc_lower.contains("/registration"));
+        if is_login_redirect && !has_session_rotation {
+            return Err(ProviderCredError::LoginRequired(format!(
+                "yandex auth/update redirected to login ({loc})"
+            )));
+        }
+        if has_session_rotation || loc_lower.contains("telemost.yandex.") {
+            return Ok(set_cookies);
+        }
+        return Err(ProviderCredError::LoginRequired(format!(
+            "yandex auth/update: status {status} without rotated cookies (location={loc:?})"
+        )));
+    }
+    if status == 200 {
+        if has_session_rotation {
+            return Ok(set_cookies);
+        }
+        return Err(ProviderCredError::LoginRequired(
+            "yandex auth/update: 200 without rotated Session_id/sessionid2/sessar".to_owned(),
+        ));
+    }
+    Err(ProviderCredError::Other(format!(
+        "yandex auth/update: unexpected status {status}"
+    )))
+}
+
+/// Refreshes Yandex session cookies headlessly via `GET https://passport.yandex.ru/auth/update`
+/// with `redirect::Policy::none()` so rotated `Set-Cookie` headers (`Session_id`, `sessionid2`,
+/// `sessar`) are captured directly from the `302` response.
+pub async fn yandex_refresh_cookies(
+    cookie_header: &str,
+    url_override: Option<&str>,
+) -> Result<Vec<String>, ProviderCredError> {
+    if telemost_uid_from_cookie(cookie_header).is_none() {
+        return Err(ProviderCredError::LoginRequired(
+            "telemost: no Session_id uid in stored cookie header".to_owned(),
+        ));
+    }
+    let endpoint = url_override.unwrap_or(DEFAULT_YANDEX_AUTH_UPDATE_URL);
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(15))
+        .build()
+        .map_err(|e| ProviderCredError::Other(e.to_string()))?;
+
+    let resp = client
+        .get(endpoint)
+        .header("Cookie", cookie_header)
+        .header("Referer", "https://telemost.yandex.ru/")
+        .header(
+            "User-Agent",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/153.0.0.0 Safari/537.36",
+        )
+        .send()
+        .await
+        .map_err(|e| ProviderCredError::Other(e.to_string()))?;
+
+    let status = resp.status().as_u16();
+    let location = resp
+        .headers()
+        .get(http::header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .map(ToOwned::to_owned);
+    let set_cookies: Vec<String> = resp
+        .headers()
+        .get_all(http::header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok().map(ToOwned::to_owned))
+        .collect();
+
+    classify_yandex_refresh_response(status, location.as_deref(), set_cookies)
+}
+
+/// Anonymously probes whether a Telemost conference room URL is still live (`200 OK` -> `true`,
+/// `404`/`410` -> `false`). Requires no Yandex account cookies.
+pub async fn probe_telemost_room(
+    room_url: &str,
+    api_base_override: Option<&str>,
+) -> anyhow::Result<bool> {
+    let trimmed = room_url.trim();
+    if trimmed.is_empty() {
+        return Ok(false);
+    }
+    let full_url = if trimmed.starts_with("https://") {
+        trimmed.to_owned()
+    } else {
+        format!("{TELEMOST_ROOM_PREFIX}{trimmed}")
+    };
+    let base = api_base_override.unwrap_or(TELEMOST_DEFAULT_API_URL);
+    let escaped = url::form_urlencoded::byte_serialize(full_url.as_bytes()).collect::<String>();
+    let mut endpoint = url::Url::parse(&format!("{base}/conferences/{escaped}/connection"))?;
+    endpoint
+        .query_pairs_mut()
+        .append_pair("next_gen_media_platform_allowed", "true")
+        .append_pair("display_name", "probe")
+        .append_pair("waiting_room_supported", "true");
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()?;
+    let resp = client
+        .get(endpoint)
+        .header("Origin", "https://telemost.yandex.ru")
+        .header("Referer", "https://telemost.yandex.ru/")
+        .header("Client-Instance-Id", Uuid::new_v4().to_string())
+        .header("X-Telemost-Client-Version", "211.2.0")
+        .send()
+        .await?;
+
+    let code = resp.status().as_u16();
+    if code == 200 {
+        Ok(true)
+    } else if code == 404 || code == 410 {
+        Ok(false)
+    } else {
+        anyhow::bail!("telemost probe {full_url}: status {code}")
+    }
 }
 
 /// Creates a Telemost conference using Yandex account cookies and returns its room URL.
@@ -212,7 +259,7 @@ pub async fn create_telemost_room(
     Ok(out.uri)
 }
 
-/// Reusable, persisted Telemost room pool (never deletes rooms; hands out idle rooms first).
+/// Reusable, persisted Telemost room pool (hands out idle rooms first; supports dead-room pruning).
 pub struct TelemostPool {
     rooms: Mutex<Vec<String>>,
     path: Option<PathBuf>,
@@ -259,9 +306,28 @@ impl TelemostPool {
             return;
         }
         g.push(trimmed.to_owned());
+        self.persist_locked(&g);
+    }
+
+    pub fn remove(&self, room_url: &str) -> bool {
+        let trimmed = room_url.trim();
+        let mut g = self.rooms.lock();
+        let before = g.len();
+        g.retain(|r| r != trimmed);
+        if g.len() != before {
+            self.persist_locked(&g);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn persist_locked(&self, rooms: &[String]) {
         if let Some(p) = &self.path {
-            let mut body = g.join("\n");
-            body.push('\n');
+            let mut body = rooms.join("\n");
+            if !body.is_empty() {
+                body.push('\n');
+            }
             if let Err(e) = write_file_atomic_0600(p, body.as_bytes()) {
                 tracing::warn!("vks telemost pool: persist: {e}");
             }

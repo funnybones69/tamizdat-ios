@@ -5,25 +5,14 @@
 
 #[cfg(target_os = "linux")]
 use std::io;
-use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::Parser;
 use tamizdat_core::cli_args::normalize_os_args;
 use tamizdat_core::configurl;
-use tamizdat_tun::desktop::{
-    parse_go_duration, parse_so_mark, ExpvarExtras, PidFileGuard, DEFAULT_WGTURN_STATE_PATH,
-};
-#[cfg(target_os = "linux")]
-use tamizdat_tun::desktop::{WgTurnProxyClient, WgTurnProxyConfig};
+use tamizdat_tun::desktop::{parse_go_duration, parse_so_mark, ExpvarExtras, PidFileGuard};
 use tamizdat_tun::tunengine::Options as TunOptions;
-
-const DEFAULT_VK_APP_ID: &str = "6287487";
-const DEFAULT_VK_APP_SECRET: &str = "QbYic1K3lEV5kTGiqlq2";
-const DEFAULT_VK_USER_AGENT: &str =
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36";
-const DEFAULT_VK_DEVICE_ID: &str = "tamizdat-router-v1";
 
 #[derive(Debug, Parser)]
 #[command(name = "tamizdat-tun-linux", about = "Tamizdat Linux TUN client")]
@@ -58,60 +47,6 @@ struct Args {
     strict_single_h2: bool,
     #[arg(long = "ignore-sigterm", default_value_t = false)]
     ignore_sigterm: bool,
-
-    // VK TURN / WGTURN hook flags
-    #[arg(long = "vk-hash", default_value = "")]
-    vk_hash: String,
-    #[arg(long = "vk-hash-file", default_value = "")]
-    vk_hash_file: String,
-    #[arg(long = "vk-workers", default_value_t = 12)]
-    vk_workers: usize,
-    #[arg(long = "vk-turn-udp", default_value_t = false)]
-    vk_turn_udp: bool,
-    #[arg(long = "vk-turn-host", default_value = "")]
-    vk_turn_host: String,
-    #[arg(long = "vk-turn-port", default_value = "")]
-    vk_turn_port: String,
-    #[arg(long = "vk-frame", default_value_t = 1150)]
-    vk_frame: usize,
-    #[arg(long = "vk-turn-user", default_value = "")]
-    vk_turn_user: String,
-    #[arg(long = "vk-turn-pass", default_value = "")]
-    vk_turn_pass: String,
-    #[arg(long = "vk-turn-urls", default_value = "")]
-    vk_turn_urls: String,
-    #[arg(long = "vk-creds-cache", default_value = "")]
-    vk_creds_cache: String,
-    #[arg(long = "vk-direct", default_value_t = false)]
-    vk_direct: bool,
-    #[arg(long = "vk-app-id", default_value = DEFAULT_VK_APP_ID)]
-    vk_app_id: String,
-    #[arg(long = "vk-app-secret", default_value = DEFAULT_VK_APP_SECRET)]
-    vk_app_secret: String,
-    #[arg(long = "vk-user-agent", default_value = DEFAULT_VK_USER_AGENT)]
-    vk_user_agent: String,
-    #[arg(long = "vk-device-id", default_value = DEFAULT_VK_DEVICE_ID)]
-    vk_device_id: String,
-    #[arg(long = "vk-captcha-mode", default_value = "rjs")]
-    vk_captcha_mode: String,
-    #[arg(long = "vk-credential-mode", default_value = "auto")]
-    vk_credential_mode: String,
-    #[arg(long = "vk-captcha-dir", default_value = "")]
-    vk_captcha_dir: String,
-    #[arg(long = "vk-captcha-wait", default_value = "15m")]
-    vk_captcha_wait: String,
-
-    // FragPoC flags (multi-transport parity)
-    #[arg(long = "fragpoc-workers", default_value_t = 16)]
-    fragpoc_workers: usize,
-    #[arg(long = "fragpoc-down-window", default_value_t = 0)]
-    fragpoc_down_window: usize,
-    #[arg(long = "fragpoc-max-payload", default_value_t = 0)]
-    fragpoc_max_payload: usize,
-    #[arg(long = "fragpoc-port-pool", default_value = "")]
-    fragpoc_port_pool: String,
-    #[arg(long = "fragpoc-secure", default_value_t = false)]
-    fragpoc_secure: bool,
 
     // VKS / VKS-native flags (multi-transport parity)
     #[arg(long = "vks", default_value = "")]
@@ -304,46 +239,8 @@ async fn main() -> ExitCode {
     let args = Args::parse_from(norm);
 
     let mode = args.transport.trim().to_ascii_lowercase();
-    if !matches!(
-        mode.as_str(),
-        "h2" | "fragpoc" | "vkturn" | "vks" | "vksnative"
-    ) {
-        eprintln!("error: -transport must be h2, fragpoc, vkturn, vks, or vksnative");
-        return ExitCode::from(2);
-    }
-
-    let vk_hash = if !args.vk_hash_file.trim().is_empty() {
-        match std::fs::read_to_string(args.vk_hash_file.trim()) {
-            Ok(s) => s.trim().to_string(),
-            Err(e) => {
-                eprintln!("error: -vk-hash-file: {e}");
-                return ExitCode::from(2);
-            }
-        }
-    } else {
-        args.vk_hash.trim().to_string()
-    };
-
-    if mode == "vkturn"
-        && !args.vk_direct
-        && vk_hash.is_empty()
-        && args.vk_turn_user.trim().is_empty()
-        && args.vk_creds_cache.trim().is_empty()
-    {
-        eprintln!(
-            "error: -transport vkturn requires -vk-hash, -vk-creds-cache, or pre-shared TURN creds"
-        );
-        return ExitCode::from(2);
-    }
-    let has_any_turn = !args.vk_turn_user.trim().is_empty()
-        || !args.vk_turn_pass.trim().is_empty()
-        || !args.vk_turn_urls.trim().is_empty();
-    if has_any_turn
-        && (args.vk_turn_user.trim().is_empty()
-            || args.vk_turn_pass.trim().is_empty()
-            || args.vk_turn_urls.trim().is_empty())
-    {
-        eprintln!("error: pre-shared VK TURN creds require all of -vk-turn-user/-vk-turn-pass/-vk-turn-urls");
+    if !matches!(mode.as_str(), "h2" | "vks" | "vksnative") {
+        eprintln!("error: -transport must be h2, vks, or vksnative");
         return ExitCode::from(2);
     }
 
@@ -397,26 +294,6 @@ async fn main() -> ExitCode {
             max_tr = resolved.max_transports,
             so_mark,
             mtu = tun_opts.mtu,
-            vk_hash_set = !vk_hash.is_empty(),
-            vk_workers = args.vk_workers,
-            vk_udp = args.vk_turn_udp,
-            vk_direct = args.vk_direct,
-            vk_app = %args.vk_app_id,
-            vk_secret_set = !args.vk_app_secret.is_empty(),
-            vk_ua = %args.vk_user_agent,
-            vk_dev = %args.vk_device_id,
-            vk_captcha = %args.vk_captcha_mode,
-            vk_cred_mode = %args.vk_credential_mode,
-            vk_captcha_dir = %args.vk_captcha_dir,
-            vk_captcha_wait = %args.vk_captcha_wait,
-            vk_turn_host = %args.vk_turn_host,
-            vk_turn_port = %args.vk_turn_port,
-            vk_frame = args.vk_frame,
-            fragpoc_workers = args.fragpoc_workers,
-            fragpoc_down_window = args.fragpoc_down_window,
-            fragpoc_max_payload = args.fragpoc_max_payload,
-            fragpoc_port_pool = %args.fragpoc_port_pool,
-            fragpoc_secure = args.fragpoc_secure,
             vks_spec = %args.vks_spec,
             vks_token_set = !args.vks_token.is_empty(),
             vks_key_set = !args.vks_key.is_empty(),
@@ -426,10 +303,9 @@ async fn main() -> ExitCode {
             vks_wake_zone = %args.vks_wake_zone,
             vks_tr = %args.vks_transport,
             vks_dns = %args.vks_dns,
-            state_path = DEFAULT_WGTURN_STATE_PATH,
             "validated Linux TUN config"
         );
-        let _ = (ExpvarExtras::default(), PathBuf::new());
+        let _ = ExpvarExtras::default();
         eprintln!(
             "tamizdat-tun-linux: Linux-only TUN runtime (unsupported on {})",
             std::env::consts::OS
@@ -439,7 +315,7 @@ async fn main() -> ExitCode {
 
     #[cfg(target_os = "linux")]
     {
-        match run_linux(&args, &mode, &vk_hash, so_mark, resolved, tun_opts).await {
+        match run_linux(&args, &mode, so_mark, resolved, tun_opts).await {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("tamizdat-tun-linux: {e}");
@@ -453,7 +329,6 @@ async fn main() -> ExitCode {
 async fn run_linux(
     args: &Args,
     mode: &str,
-    vk_hash: &str,
     so_mark: u32,
     resolved: ResolvedConfig,
     mut tun_opts: TunOptions,
@@ -461,8 +336,8 @@ async fn run_linux(
     use std::sync::Arc;
 
     use tamizdat_client::{
-        build_transport_dialer, ClientConfig, FragpocTransportConfig, RawDialHook, TransportConfig,
-        TransportDialer, TransportMode, VkTurnTransportConfig, VksTransportConfig,
+        build_transport_dialer, ClientConfig, RawDialHook, TransportConfig, TransportMode,
+        VksTransportConfig,
     };
     use tamizdat_core::{AsyncDialer, AsyncStream};
     use tamizdat_tun::desktop::{apply_so_mark_fd, spawn_expvar_server};
@@ -525,133 +400,48 @@ async fn run_linux(
         None
     };
 
-    enum LinuxUpstream {
-        WgTurn(WgTurnProxyClient),
-        Transport(Arc<TransportDialer>),
-    }
-
-    let upstream = if mode == "vkturn" && !args.vk_direct {
-        let vk_hashes: Vec<String> = vk_hash
-            .split([',', '\n'])
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-            .collect();
-        let turn_urls: Vec<String> = args
-            .vk_turn_urls
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-            .collect();
-        let captcha_wait = parse_go_duration(&args.vk_captcha_wait)
-            .unwrap_or_else(|_| Duration::from_secs(15 * 60));
-        let wg_cfg = WgTurnProxyConfig {
-            peer_addr: resolved.server_addr.clone(),
-            workers: args.vk_workers,
-            use_udp: args.vk_turn_udp,
-            vk_hashes,
-            device_id: args.vk_device_id.clone(),
-            conn_password: hex::encode(resolved.master_short_id),
-            vk_app_id: args.vk_app_id.clone(),
-            vk_app_secret: args.vk_app_secret.clone(),
-            user_agent: args.vk_user_agent.clone(),
-            captcha_mode: args.vk_captcha_mode.clone(),
-            captcha_dir: (!args.vk_captcha_dir.trim().is_empty())
-                .then(|| PathBuf::from(args.vk_captcha_dir.trim())),
-            captcha_wait,
-            credential_mode: args.vk_credential_mode.clone(),
-            turn_host: args.vk_turn_host.clone(),
-            turn_port: args.vk_turn_port.clone(),
-            sni: resolved.server_name.clone(),
-            cred_cache: (!args.vk_creds_cache.trim().is_empty())
-                .then(|| PathBuf::from(args.vk_creds_cache.trim())),
-            state_path: PathBuf::from(DEFAULT_WGTURN_STATE_PATH),
-            turn_user: args.vk_turn_user.clone(),
-            turn_pass: args.vk_turn_pass.clone(),
-            turn_urls,
-            ..WgTurnProxyConfig::default()
-        };
-        let proxy = WgTurnProxyClient::start(wg_cfg).await?;
-        LinuxUpstream::WgTurn(proxy)
+    let pool_variant = if args.strict_single_h2 {
+        "v1".to_string()
     } else {
-        let pool_variant = if args.strict_single_h2 {
-            "v1".to_string()
-        } else {
-            args.pool_variant.clone()
-        };
-        let transport_mode = TransportMode::parse(mode)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
-        let h2_cfg = ClientConfig {
-            server_addr: resolved.server_addr.clone(),
-            server_name: resolved.server_name.clone(),
-            primary_sni: resolved.server_name.clone(),
-            server_names: resolved.server_names,
-            public_key: resolved.public_key,
-            master_short_id: resolved.master_short_id,
-            fingerprint: resolved.fingerprint,
-            min_transports: resolved.min_transports,
-            max_transports: resolved.max_transports,
-            tcp_fragmentation: args.tcpfrag,
-            pool_variant,
-            raw_dialer,
-            ..ClientConfig::default()
-        };
-        let tcfg = TransportConfig {
-            mode: transport_mode,
-            h2: h2_cfg,
-            fragpoc: FragpocTransportConfig {
-                server_addr: resolved.server_addr.clone(),
-                short_id: resolved.master_short_id,
-                secure: args.fragpoc_secure,
-                max_payload: args.fragpoc_max_payload,
-                workers: args.fragpoc_workers,
-                down_window: args.fragpoc_down_window,
-                port_pool: args.fragpoc_port_pool.clone(),
-                ..FragpocTransportConfig::default()
-            },
-            vkturn: VkTurnTransportConfig {
-                server_addr: resolved.server_addr,
-                short_id: resolved.master_short_id,
-                vk_hashes: vk_hash.to_string(),
-                sni: resolved.server_name,
-                workers: args.vk_workers,
-                use_udp: args.vk_turn_udp,
-                turn_host: args.vk_turn_host.clone(),
-                turn_port: args.vk_turn_port.clone(),
-                direct: args.vk_direct,
-                max_frame_payload: args.vk_frame,
-                turn_user: args.vk_turn_user.clone(),
-                turn_pass: args.vk_turn_pass.clone(),
-                turn_urls: args.vk_turn_urls.clone(),
-                cred_cache_path: (!args.vk_creds_cache.trim().is_empty())
-                    .then(|| PathBuf::from(args.vk_creds_cache.trim())),
-                captcha_dir: (!args.vk_captcha_dir.trim().is_empty())
-                    .then(|| PathBuf::from(args.vk_captcha_dir.trim())),
-                ..VkTurnTransportConfig::default()
-            },
-            vks: VksTransportConfig {
-                spec: args.vks_spec.clone(),
-                short_id_hex: hex::encode(resolved.master_short_id),
-                provider_token: args.vks_token.clone(),
-                key_hex: args.vks_key.clone(),
-                device_id_path: args.vks_device_id.clone(),
-                channel_id: args.vks_channel.clone(),
-                wake_dns_server: args.vks_wake_dns.clone(),
-                wake_zone: args.vks_wake_zone.clone(),
-                transport_override: args.vks_transport.clone(),
-                dns_server: args.vks_dns.clone(),
-                listen_addr: String::new(),
-            },
-        };
-        let dialer = build_transport_dialer(tcfg).map_err(|e| io::Error::other(e.to_string()))?;
-        LinuxUpstream::Transport(dialer)
+        args.pool_variant.clone()
     };
-
-    let dialer: Arc<dyn AsyncDialer> = match &upstream {
-        LinuxUpstream::WgTurn(p) => p.dialer(),
-        LinuxUpstream::Transport(d) => Arc::clone(d) as Arc<dyn AsyncDialer>,
+    let transport_mode = TransportMode::parse(mode)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+    let h2_cfg = ClientConfig {
+        server_addr: resolved.server_addr.clone(),
+        server_name: resolved.server_name.clone(),
+        primary_sni: resolved.server_name.clone(),
+        server_names: resolved.server_names,
+        public_key: resolved.public_key,
+        master_short_id: resolved.master_short_id,
+        fingerprint: resolved.fingerprint,
+        min_transports: resolved.min_transports,
+        max_transports: resolved.max_transports,
+        tcp_fragmentation: args.tcpfrag,
+        pool_variant,
+        raw_dialer,
+        ..ClientConfig::default()
     };
+    let tcfg = TransportConfig {
+        mode: transport_mode,
+        h2: h2_cfg,
+        vks: VksTransportConfig {
+            spec: args.vks_spec.clone(),
+            short_id_hex: hex::encode(resolved.master_short_id),
+            provider_token: args.vks_token.clone(),
+            key_hex: args.vks_key.clone(),
+            device_id_path: args.vks_device_id.clone(),
+            channel_id: args.vks_channel.clone(),
+            wake_dns_server: args.vks_wake_dns.clone(),
+            wake_zone: args.vks_wake_zone.clone(),
+            transport_override: args.vks_transport.clone(),
+            dns_server: args.vks_dns.clone(),
+            listen_addr: String::new(),
+        },
+    };
+    let transport_dialer =
+        build_transport_dialer(tcfg).map_err(|e| io::Error::other(e.to_string()))?;
+    let dialer: Arc<dyn AsyncDialer> = Arc::clone(&transport_dialer) as Arc<dyn AsyncDialer>;
 
     let tun_name = args.tun_name.clone();
     let tun_addr = args.tun_addr.trim().to_string();
@@ -713,9 +503,6 @@ async fn run_linux(
 
     session.stop().await?;
     engine.close();
-    match upstream {
-        LinuxUpstream::WgTurn(p) => p.stop().await,
-        LinuxUpstream::Transport(d) => d.close(),
-    }
+    transport_dialer.close();
     Ok(())
 }

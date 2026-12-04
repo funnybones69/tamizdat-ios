@@ -1,13 +1,8 @@
-//! SFU/WebRTC engine abstractions, shared ICE/reconnector helpers, and all 6 engines:
-//! `builtin` (provider dispatch + loopback test engine), `goolom` (Telemost), `mts` (MTS Link),
-//! `jazz` (SaluteJazz), `jitsi` (Jitsi Meet), and `livekit` (WB Stream).
+//! SFU/WebRTC engine abstractions, shared ICE/reconnector helpers, and engines:
+//! `goolom` (Yandex Telemost) and `builtin` (provider dispatch + in-process loopback test engine).
 
 pub mod builtin;
 pub mod goolom;
-pub mod jazz;
-pub mod jitsi;
-pub mod livekit;
-pub mod mts;
 
 use std::collections::HashMap;
 use std::io;
@@ -181,22 +176,6 @@ fn engine_registry() -> &'static RwLock<HashMap<String, EngineFactory>> {
         m.insert(
             "goolom".to_owned(),
             Arc::new(|cfg| Ok(Arc::new(goolom::GoolomSession::new(cfg)?))),
-        );
-        m.insert(
-            "mts".to_owned(),
-            Arc::new(|cfg| Ok(Arc::new(mts::MtsSession::new(cfg)?))),
-        );
-        m.insert(
-            "jazz".to_owned(),
-            Arc::new(|cfg| Ok(Arc::new(jazz::JazzSession::new(cfg)?))),
-        );
-        m.insert(
-            "jitsi".to_owned(),
-            Arc::new(|cfg| Ok(Arc::new(jitsi::JitsiSession::new(cfg)?))),
-        );
-        m.insert(
-            "livekit".to_owned(),
-            Arc::new(|cfg| Ok(Arc::new(livekit::LiveKitSession::new(cfg)?))),
         );
         m.insert(
             "builtin".to_owned(),

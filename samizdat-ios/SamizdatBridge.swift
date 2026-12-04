@@ -46,8 +46,8 @@ final class SamizdatBridge: ObservableObject {
     private let fileLogLinesCap = 1000
 
     /// Published UI/export log cap. Keep this small enough for Telegram and
-    /// manual review, but large enough to capture a full VK TURN startup +
-    /// refresh/quota sequence.
+    /// manual review, but large enough to capture a full Telemost VKS startup
+    /// and whitelist-failover sequence.
     private let unifiedLogLinesCap = 500
 
     private var statusObserver: NSObjectProtocol?

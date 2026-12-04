@@ -111,12 +111,11 @@ void tamizdat_ios_set_verbose_flow_logs(bool enabled);
  *       "tun_prefix": 15,
  *       "fingerprint": "ios",
  *       "vks": {
- *         "mode": "native" | "olc",
- *         "specs": "telemost:...,mts:...",
+ *         "mode": "native",
+ *         "specs": "telemost:https://telemost.yandex.ru/j/...",
  *         "short_id_hex": "...",
  *         "wake_dns": "77.88.8.8:53",
- *         "wake_zone": "wake.example.com",
- *         "listen_port": 18444
+ *         "wake_zone": "wake.example.com"
  *       }
  *     }
  * - `callbacks`: optional pointer (may be NULL); copied by value before returning.
@@ -206,7 +205,6 @@ char *tamizdat_ios_ping_snapshot_json(void);
  *   "upstreamMode": "main",
  *   "vksRunning": false,
  *   "vksNativeRunning": false,
- *   "vksOlcRunning": false,
  *   "loginRequired": "",
  *   "realShape": "bulk",
  *   "lockedFlows": 0,
@@ -223,12 +221,12 @@ char *tamizdat_ios_ping_snapshot_json(void);
 char *tamizdat_ios_get_stats_json(void);
 
 /* -------------------------------------------------------------------------
- * VKS room-transport controls (Native + OLC fallback + provider cookies)
+ * VKS room-transport controls (Native Telemost + provider cookies)
  * ------------------------------------------------------------------------- */
 
 /**
  * Arms/re-arms the native VKS room transport using the active profile's server
- * pubkey/SNI and the supplied room specs. Returns JSON `{"status":"...","error":"..."}`
+ * pubkey/SNI and the supplied Telemost room specs. Returns JSON `{"status":"...","error":"..."}`
  * (caller must free).
  */
 char *tamizdat_ios_start_vks_native(
@@ -239,33 +237,20 @@ char *tamizdat_ios_start_vks_native(
 );
 
 /**
- * Starts the legacy OLC VKS ladder (with low-memory smux buffers) on loopback
- * `127.0.0.1:<listen_port>` (or in-process dial if `listen_port == 0`).
- * Returns JSON `{"status":"...","addr":"...","error":"..."}` (caller must free).
- */
-char *tamizdat_ios_start_vks_olc(
-    const char *specs,
-    const char *short_id_hex,
-    const char *wake_dns,
-    const char *wake_zone,
-    uint16_t listen_port
-);
-
-/**
- * Stops both native and OLC VKS transports and shuts down cached room sessions.
+ * Stops the native VKS transport and shuts down cached room sessions.
  * Returns JSON `{"status":"stopped"}` (caller must free).
  */
 char *tamizdat_ios_stop_vks(void);
 
 /**
- * Uploads a WebView-captured provider Cookie header (`"telemost"` or `"mts"`)
+ * Uploads a WebView-captured provider Cookie header (`"telemost"`)
  * to the server through the active carrier. Returns `""` on success or an error
  * message string (caller must free).
  */
 char *tamizdat_ios_upload_vks_creds(const char *provider, const char *cookie_header);
 
 /**
- * Returns comma-separated VKS providers needing fresh login (e.g. `"telemost,mts"`
+ * Returns comma-separated VKS providers needing fresh login (e.g. `"telemost"`
  * or `""` when none; caller must free).
  */
 char *tamizdat_ios_vks_login_required(void);

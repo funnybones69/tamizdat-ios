@@ -7,7 +7,6 @@ members = [
     "crates/tamizdat-h2",
     "crates/tamizdat-fakeip",
     "crates/tamizdat-routing",
-    "crates/tamizdat-transports",
     "crates/tamizdat-vks",
     "crates/tamizdat-client",
     "crates/tamizdat-tun",
@@ -76,10 +75,12 @@ panic = "abort"
 
 # TAMIZDAT PATCH: vendored rustls 0.23.44 with a session_id hook for the
 # Tamizdat ClientHello authentication (see vendor/rustls/TAMIZDAT-PATCH.md),
-# plus nix 0.26.4 patched for iOS libc >= 0.2.155 (SysControlAddr is macOS-only).
+# nix 0.26.4 patched for iOS libc >= 0.2.155 (SysControlAddr is macOS-only),
+# and webrtc-ice 0.14.0 patched for TURN-over-TCP/TLS (RFC 4571/5766) + DNS resolution.
 [patch.crates-io]
 rustls = { path = "vendor/rustls" }
 nix = { path = "vendor/nix-0.26.4" }
+webrtc-ice = { path = "vendor/webrtc-ice" }
 
 # Size-optimized release profile for iOS NetworkExtension (50 MiB jetsam cap).
 [profile.release-ios]

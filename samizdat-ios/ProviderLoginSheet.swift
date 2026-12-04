@@ -1,18 +1,18 @@
 import SwiftUI
 import WebKit
 
-/// In-app login for a VKS provider whose server-side session died.
+/// In-app Yandex Passport login for Telemost room creation cookies.
 ///
 /// The user signs in inside a throwaway (non-persistent) web view; once the
-/// session cookies appear they are sent to the server through the tunnel and
-/// the web view's storage is dropped with the sheet. Cookies are never logged
-/// or kept on the phone.
+/// Yandex `Session_id` cookie appears it is sent to the server through the
+/// active tunnel (`POST vks-creds.tamizdat.invalid:80/creds/telemost`) and the
+/// web view's storage is dropped with the sheet. Cookies are never logged or
+/// kept on the phone.
 struct ProviderLoginSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.themeTokens) private var theme
 
-    let provider: String
-    /// Called after the server accepted the new session.
+    /// Called after the server accepted the new Yandex session.
     var onSuccess: () -> Void = {}
 
     @State private var phase: Phase = .browsing
@@ -28,8 +28,8 @@ struct ProviderLoginSheet: View {
         NavigationStack {
             ZStack(alignment: .bottom) {
                 LoginWebView(
-                    startURL: ProviderLogin.startURL(for: provider),
-                    isSessionReady: { ProviderLogin.isSessionReady($0, provider: provider) },
+                    startURL: ProviderLogin.startURL,
+                    isSessionReady: { ProviderLogin.isSessionReady($0) },
                     onSession: { cookies in handleSession(cookies) }
                 )
                 .ignoresSafeArea(edges: .bottom)
@@ -40,7 +40,7 @@ struct ProviderLoginSheet: View {
                 }
             }
             .preferredColorScheme(theme.isDark ? .dark : .light)
-            .navigationTitle("Вход в \(VKSPreferences.providerDisplayName(provider))")
+            .navigationTitle("Вход в Яндекс (Telemost)")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -84,10 +84,12 @@ struct ProviderLoginSheet: View {
         guard !uploadStarted else { return }
         uploadStarted = true
         phase = .uploading
-        let header = ProviderLogin.cookieHeader(cookies, provider: provider)
+        let header = ProviderLogin.cookieHeader(cookies)
         Task {
             let error = await VPNProfileStore.shared.uploadVKSCredentials(
-                provider: provider, cookieHeader: header)
+                provider: VKSPreferences.providerID,
+                cookieHeader: header
+            )
             if let error {
                 phase = .failed("Сервер не принял вход: \(error)")
             } else {
@@ -98,45 +100,30 @@ struct ProviderLoginSheet: View {
     }
 }
 
-/// Per-provider login rules: where to start, which cookies form the session,
-/// and how to tell that the user finished signing in.
+/// Yandex Telemost login rules: where to start, which cookies form the
+/// session, and how to tell that the user finished signing in.
 enum ProviderLogin {
-    static func startURL(for provider: String) -> URL {
-        switch provider {
-        case "mts":
-            return URL(string: "https://my.mts-link.ru/")!
-        default:
-            return URL(string: "https://passport.yandex.ru/auth?retpath=https%3A%2F%2Ftelemost.yandex.ru%2F")!
-        }
-    }
+    static let startURL = URL(
+        string: "https://passport.yandex.ru/auth?retpath=https%3A%2F%2Ftelemost.yandex.ru%2F"
+    )!
 
-    private static func domainSuffix(for provider: String) -> String {
-        provider == "mts" ? "mts-link.ru" : "yandex.ru"
-    }
+    private static let domainSuffix = "yandex.ru"
 
-    private static func belongs(_ cookie: HTTPCookie, provider: String) -> Bool {
+    private static func belongs(_ cookie: HTTPCookie) -> Bool {
         let domain = cookie.domain.hasPrefix(".") ? String(cookie.domain.dropFirst()) : cookie.domain
-        let suffix = domainSuffix(for: provider)
-        return domain == suffix || domain.hasSuffix("." + suffix)
+        return domain == domainSuffix || domain.hasSuffix("." + domainSuffix)
     }
 
-    /// Telemost: a logged-in Session_id carries the uid after "|".
-    /// MTS: the refresh cookie appears only after a completed login.
-    static func isSessionReady(_ cookies: [HTTPCookie], provider: String) -> Bool {
-        let own = cookies.filter { belongs($0, provider: provider) }
-        switch provider {
-        case "mts":
-            return own.contains { $0.name == "refresh" && !$0.value.isEmpty }
-        default:
-            return own.contains { $0.name == "Session_id" && $0.value.contains("|") }
-        }
+    /// Telemost: a logged-in `Session_id` carries the Yandex uid after "|".
+    static func isSessionReady(_ cookies: [HTTPCookie]) -> Bool {
+        cookies.contains { belongs($0) && $0.name == "Session_id" && $0.value.contains("|") }
     }
 
-    /// `name=value; name=value` over the provider's cookies, de-duplicated
-    /// by name (the most specific domain wins).
-    static func cookieHeader(_ cookies: [HTTPCookie], provider: String) -> String {
+    /// `name=value; name=value` over Yandex cookies, de-duplicated by name
+    /// (the most specific domain wins).
+    static func cookieHeader(_ cookies: [HTTPCookie]) -> String {
         var byName: [String: HTTPCookie] = [:]
-        for cookie in cookies where belongs(cookie, provider: provider) {
+        for cookie in cookies where belongs(cookie) {
             if let existing = byName[cookie.name], existing.domain.count >= cookie.domain.count {
                 continue
             }

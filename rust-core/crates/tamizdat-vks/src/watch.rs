@@ -24,7 +24,7 @@ use crate::VksConfig;
 
 type HmacSha256 = Hmac<Sha256>;
 
-pub const PROVIDER_NAMES: &[&str] = &["telemost", "wbstream", "jazz", "mts"];
+pub const PROVIDER_NAMES: &[&str] = &["telemost"];
 
 pub type NativeServeFn = Arc<
     dyn Fn(
@@ -317,7 +317,17 @@ impl WatchServer {
                     return Ok(cfg);
                 }
                 Err(RoomCreateError::LoginRequired(e)) => {
-                    return Err(RoomCreateError::LoginRequired(e));
+                    if provider == "telemost" {
+                        if let Some(cfg) = self.share_busy_telemost() {
+                            tracing::warn!(
+                                "vks watch: telemost create needs login ({e}); sharing active pooled room {}",
+                                cfg.room_url
+                            );
+                            return Ok(cfg);
+                        }
+                    } else {
+                        return Err(RoomCreateError::LoginRequired(e));
+                    }
                 }
                 Err(RoomCreateError::NoDynamicRoom) => {
                     // Fall through to armed static pool.

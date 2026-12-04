@@ -11,14 +11,7 @@ use crate::client::{run_client, ClientConfig};
 use crate::watch::room_wake_key;
 use crate::{parse_spec, VksConfig};
 
-const PROVIDER_PREFIXES: &[&str] = &[
-    "telemost:",
-    "wbstream:",
-    "jitsi:",
-    "jazz:",
-    "mts:",
-    "builtin:",
-];
+const PROVIDER_PREFIXES: &[&str] = &["telemost:", "builtin:"];
 
 /// Splits an assigned room spec `"provider:roomURL"` into `(provider, roomURL)`.
 pub fn split_provider_room(spec: &str) -> Option<(String, String)> {

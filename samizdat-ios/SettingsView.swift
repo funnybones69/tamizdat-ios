@@ -7,16 +7,16 @@ import UserNotifications
 ///
 /// Структура:
 ///   Подключение      → Профиль (список профилей), Режим (Авто/Обычный/Белые списки)
-///   Каналы VKS       → порядок провайдеров (drag) + тумблер на строку
+///   Белые списки     → статус Telemost + вход в Яндекс (обновление cookies)
 ///   Уведомления      → «Переключение режима» + строка про заблокированные
 ///   Оформление       → Системная / Светлая / Тёмная
-///   Дополнительно ›  → push-экран: Параметры VKS, Детектор белых списков,
+///   Дополнительно ›  → push-экран: Параметры Telemost, Детектор белых списков,
 ///                      Проверка связи, Логи ›, Telegram для логов ›
 ///   О приложении     → версия, GitHub
 ///
 /// Навигация внутри шита — NavigationStack (push, не sheets).
 /// Сохранение кнопкой — только там, где значение нужно провалидировать
-/// (профиль, параметры VKS); остальное применяется сразу при изменении.
+/// (профиль, параметры Telemost); остальное применяется сразу при изменении.
 struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.themeTokens) private var theme
@@ -35,35 +35,17 @@ struct SettingsView: View {
     @State private var permissionStatus: UNAuthorizationStatus = .notDetermined
     @State private var permissionDeniedAlert: Bool = false
 
-    /// VKS channel list: local mirror of VKSPreferences.providerOrder
-    /// + per-provider enabled flags. Edits (drag/toggle) persist
-    /// immediately and apply on the next connect (or live via the
-    /// refreshVKSLadder provider message while connected).
-    @State private var providerOrder: [String] = VKSPreferences.providerOrder
-
-    /// Зеркала сторов. EndpointModeStore и VKSPreferences — обычные
-    /// UserDefaults-обёртки без наблюдения: читать их прямо в Binding
-    /// getter'ах нельзя, иначе после тапа ничего не перерисовывается и
-    /// подсветка «отстаёт».
+    /// Зеркало EndpointModeStore: UserDefaults-обёртка без наблюдения,
+    /// поэтому храним локальный @State для мгновенной перерисовки.
     @State private var mode: EndpointMode = EndpointModeStore.current
-    /// Provider row currently highlighted as a drop target during a
-    /// drag-reorder of the VKS ladder.
-    @State private var targetProvider: String?
-    @State private var providerEnabled: [String: Bool] = Dictionary(
-        uniqueKeysWithValues: VKSPreferences.allProviders.map {
-            ($0, VKSPreferences.providerEnabled($0))
-        }
-    )
 
-    /// Providers the server reported as needing a fresh login (from the
-    /// extension status). Empty while disconnected.
-    @State private var loginRequired: Set<String> = []
-    @State private var loginTarget: LoginTarget?
-
-    private struct LoginTarget: Identifiable {
-        let provider: String
-        var id: String { provider }
-    }
+    /// True when the server reported Telemost needs fresh Yandex cookies.
+    @State private var telemostLoginRequired: Bool = false
+    /// True while the VPN tunnel is connected (in-tunnel cookie upload works
+    /// over either H2 or Telemost).
+    @State private var isVPNConnected: Bool = false
+    @State private var showTelemostLogin: Bool = false
+    @State private var telemostUploadSuccess: Bool = false
 
     var body: some View {
         NavigationStack {
@@ -77,10 +59,10 @@ struct SettingsView: View {
                         connectionCard
                             .padding(.horizontal, 16)
 
-                        // ── Каналы VKS ────────────────────────────
-                        SectionLabel(text: "Каналы VKS")
+                        // ── Белые списки (Telemost) ───────────────
+                        SectionLabel(text: "Белые списки")
                             .padding(.top, 22)
-                        channelsCard
+                        telemostCard
                             .padding(.horizontal, 16)
 
                         // ── Уведомления ───────────────────────────
@@ -124,18 +106,25 @@ struct SettingsView: View {
             }
             .task {
                 while !Task.isCancelled {
+                    let status = await VPNProfileStore.shared.connectionStatus()
+                    let connected = (status == .connected)
+                    if connected != isVPNConnected { isVPNConnected = connected }
                     let snap = await VPNProfileStore.shared.fetchTamizdatStatus()
-                    let set = Set(snap.loginRequired.split(separator: ",").map {
-                        $0.trimmingCharacters(in: .whitespaces)
-                    }.filter { !$0.isEmpty })
-                    if set != loginRequired { loginRequired = set }
+                    let needsTelemost = snap.loginRequired
+                        .split(separator: ",")
+                        .map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
+                        .contains(VKSPreferences.providerID)
+                    if needsTelemost != telemostLoginRequired {
+                        telemostLoginRequired = needsTelemost
+                    }
                     try? await Task.sleep(for: .seconds(3))
                 }
             }
-            .sheet(item: $loginTarget) { target in
-                ProviderLoginSheet(provider: target.provider) {
-                    loginRequired.remove(target.provider)
-                    pushLadderUpdate()
+            .sheet(isPresented: $showTelemostLogin) {
+                ProviderLoginSheet {
+                    telemostLoginRequired = false
+                    telemostUploadSuccess = true
+                    pushTelemostUpdate()
                 }
                 .environment(\.themeTokens, theme)
             }
@@ -221,124 +210,101 @@ struct SettingsView: View {
         .padding(.vertical, 14)
     }
 
-    // MARK: – Каналы VKS
+    // MARK: – Белые списки (Telemost)
 
-    /// Переупорядочиваемый список провайдеров VKS: тумблер справа, порядок
-    /// меняется долгим нажатием + перетаскиванием. Первая включённая
-    /// строка — основной канал, остальные — failover. Изменения
-    /// применяются при следующем подключении (или живьём, если туннель
-    /// поднят).
-    private var channelsCard: some View {
-        CardContainer(padding: 0) {
-            VStack(spacing: 0) {
-                ForEach(providerOrder, id: \.self) { provider in
-                    channelProviderRow(provider)
-                }
+    /// Компактный статус единственного БС-канала (Яндекс Телемост) и кнопка
+    /// входа в Яндекс для обновления серверных cookies через активный туннель
+    /// (`vks-creds.tamizdat.invalid:80`).
+    private var telemostCard: some View {
+        let blob = ConfigStore.shared.load() ?? ""
+        let shortIDOK = VKSPreferences.shortIDLooksValid(profileBlob: blob)
+        let configured = VKSPreferences.isConfigured(profileBlob: blob)
+        let staticRooms = VKSPreferences.staticTelemostRoomURLs(profileBlob: blob)
+
+        let iconName: String = {
+            if telemostLoginRequired || !configured {
+                return "exclamationmark.triangle.fill"
             }
-        }
-    }
+            return "video.fill"
+        }()
+        let iconBg: Color = {
+            if telemostLoginRequired { return theme.redDim }
+            if !configured { return theme.amberDim }
+            return theme.mintDim
+        }()
+        let iconFg: Color = {
+            if telemostLoginRequired { return theme.red }
+            if !configured { return theme.amber }
+            return theme.mint
+        }()
+        let subtitle: String = {
+            if !shortIDOK {
+                return "Нет shortid в профиле"
+            }
+            if !configured {
+                return "Нет зоны wake или комнат"
+            }
+            if telemostLoginRequired {
+                return isVPNConnected
+                    ? "Нужен вход в Яндекс"
+                    : "Нужен вход · подключите VPN"
+            }
+            if telemostUploadSuccess {
+                return "Вход в Яндекс обновлён"
+            }
+            if !staticRooms.isEmpty {
+                return "Готов · комнат: \(staticRooms.count)"
+            }
+            return "Готов · через wake DNS"
+        }()
 
-    /// Строка одного провайдера: имя + тумблер.
-    ///
-    /// Порядок меняется системным drag & drop: вся строка — источник
-    /// перетаскивания (`.draggable` стартует по долгому нажатию, поэтому
-    /// обычный скролл и тап по тумблеру не ломаются), `.dropDestination`
-    /// на строке-цели переносит провайдера на её позицию (remove + insert,
-    /// не swap).
-    private func channelProviderRow(_ provider: String) -> some View {
-        HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(VKSPreferences.providerDisplayName(provider))
-                    .font(.geist(.medium, size: 15))
-                    .tracking(-0.16)
-                    .foregroundStyle(theme.text)
-                if loginRequired.contains(provider) {
-                    Text("Нужен вход")
+        return CardContainer(padding: 0) {
+            HStack(spacing: 14) {
+                IconCard(systemName: iconName, bg: iconBg, fg: iconFg)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(VKSPreferences.providerDisplayName)
+                        .font(.geist(.medium, size: 16))
+                        .tracking(-0.16)
+                        .foregroundStyle(theme.text)
+                    Text(subtitle)
                         .font(.geist(.regular, size: 12.5))
-                        .foregroundStyle(theme.red)
+                        .foregroundStyle(telemostLoginRequired ? theme.red : theme.textDim)
                 }
-            }
-            Spacer(minLength: 8)
-            if loginRequired.contains(provider) {
-                Chip(label: "Войти", isActive: true) {
-                    loginTarget = LoginTarget(provider: provider)
+                Spacer(minLength: 8)
+                Button {
+                    telemostUploadSuccess = false
+                    showTelemostLogin = true
+                } label: {
+                    Text("Войти в Яндекс")
+                        .font(.geist(.semibold, size: 12.5))
+                        .tracking(-0.12)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(
+                            Capsule().fill(
+                                telemostLoginRequired
+                                    ? theme.red
+                                    : (isVPNConnected ? theme.chipActive : theme.chip)
+                            )
+                        )
+                        .foregroundStyle(
+                            telemostLoginRequired
+                                ? Color.white
+                                : (isVPNConnected ? theme.chipActiveText : theme.textMuted)
+                        )
                 }
+                .buttonStyle(.plain)
+                .disabled(!isVPNConnected)
+                .opacity(isVPNConnected ? 1.0 : 0.55)
             }
-            Toggle("", isOn: Binding(
-                get: { providerEnabled[provider] ?? true },
-                set: { newValue in
-                    providerEnabled[provider] = newValue
-                    VKSPreferences.setProviderEnabled(provider, newValue)
-                    pushLadderUpdate()
-                }
-            ))
-            .labelsHidden()
-            .tint(theme.mint)
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
-        .background(providerRowBackground(provider: provider))
-        .overlay(alignment: .top) {
-            if targetProvider == provider {
-                Rectangle()
-                    .fill(theme.mint)
-                    .frame(height: 2)
-            }
-        }
-        .contentShape(Rectangle())
-        .draggable(provider) {
-            Text(VKSPreferences.providerDisplayName(provider))
-                .font(.geist(.semibold, size: 13))
-                .foregroundStyle(theme.text)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 7)
-                .background(Capsule().fill(theme.chip))
-        }
-        .dropDestination(for: String.self) { items, _ in
-            guard let dragged = items.first else { return false }
-            let moved = moveProvider(dragged, before: provider)
-            targetProvider = nil
-            return moved
-        } isTargeted: { targeted in
-            if targeted {
-                targetProvider = provider
-            } else if targetProvider == provider {
-                targetProvider = nil
-            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 14)
         }
     }
 
-    /// Переносит `dragged` на позицию `destination` (remove + insert).
-    /// Возвращает false, если строка не найдена или порядок не изменился.
-    private func moveProvider(_ dragged: String, before destination: String) -> Bool {
-        guard dragged != destination,
-              let from = providerOrder.firstIndex(of: dragged),
-              let to = providerOrder.firstIndex(of: destination) else { return false }
-        var updated = providerOrder
-        updated.remove(at: from)
-        let insertAt = min(to, updated.count)
-        updated.insert(dragged, at: insertAt)
-        guard updated != providerOrder else { return false }
-        withAnimation(.easeInOut(duration: 0.18)) {
-            providerOrder = updated
-        }
-        VKSPreferences.providerOrder = updated
-        pushLadderUpdate()
-        return true
-    }
-
-    @ViewBuilder
-    private func providerRowBackground(provider: String) -> some View {
-        // Отключённый провайдер визуально гаснет.
-        let on = providerEnabled[provider] ?? true
-        Rectangle()
-            .fill(on ? Color.clear : theme.chip)
-            .opacity(on ? 0 : 0.5)
-    }
-
-    /// Живое применение лестницы в работающий туннель (no-op при
+    /// Живое применение параметров Telemost в работающий туннель (no-op при
     /// отключённом VPN — следующий connect читает те же ключи).
-    private func pushLadderUpdate() {
+    private func pushTelemostUpdate() {
         Task { await VPNProfileStore.shared.refreshVKSLadder() }
     }
 
@@ -600,16 +566,17 @@ extension EndpointMode {
 
 // MARK: – Дополнительно (push-экран)
 
-/// Дополнительно: параметры VKS (override'ы с плейсхолдерами из ссылки),
+/// Дополнительно: параметры Telemost (override'ы с плейсхолдерами из ссылки),
 /// детектор белых списков, проверка связи, логи, Telegram для логов.
 private struct AdvancedView: View {
     @Environment(\.themeTokens) private var theme
 
-    // Параметры VKS — черновики; применяются кнопкой «Сохранить»
-    // (shortid нужно валидировать).
-    @State private var vksShortIDDraft: String = ""
-    @State private var vksWakeDNSDraft: String = ""
-    @State private var vksWakeZoneDraft: String = ""
+    // Параметры Telemost — черновики; применяются кнопкой «Сохранить»
+    // (shortid нужно валидировать). Пустое поле = брать значение из ссылки.
+    @State private var vksShortIDDraft: String = VKSPreferences.shortIDOverride
+    @State private var vksWakeDNSDraft: String = VKSPreferences.wakeDNSOverride
+    @State private var vksWakeZoneDraft: String = VKSPreferences.wakeZoneOverride
+    @State private var vksTelemostRoomsDraft: String = VKSPreferences.telemostRoomsOverride
     @State private var vksFeedback: String = ""
 
     // Детектор белых списков.
@@ -626,7 +593,7 @@ private struct AdvancedView: View {
 
             ScrollView {
                 VStack(spacing: 0) {
-                    SectionLabel(text: "Параметры VKS")
+                    SectionLabel(text: "Параметры Telemost")
                     vksParamsCard
                         .padding(.horizontal, 16)
 
@@ -654,7 +621,7 @@ private struct AdvancedView: View {
         .navigationBarTitleDisplayMode(.inline)
     }
 
-    // MARK: Параметры VKS
+    // MARK: Параметры Telemost
 
     private var activeProfileBlob: String {
         ConfigStore.shared.load() ?? ""
@@ -672,7 +639,7 @@ private struct AdvancedView: View {
                 HStack(spacing: 12) {
                     IconCard(systemName: "network",
                              bg: theme.mintDim, fg: theme.mint)
-                    Text("Параметры VKS")
+                    Text("Параметры Telemost")
                         .font(.geist(.medium, size: 16))
                         .tracking(-0.16)
                         .foregroundStyle(theme.text)
@@ -688,6 +655,9 @@ private struct AdvancedView: View {
                 vksField("Зона",
                          placeholder: linkWakeZonePlaceholder,
                          text: $vksWakeZoneDraft)
+                vksField("Комнаты (URL/ID)",
+                         placeholder: linkTelemostRoomsPlaceholder,
+                         text: $vksTelemostRoomsDraft)
 
                 if !vksFeedback.isEmpty {
                     Text(vksFeedback)
@@ -733,6 +703,13 @@ private struct AdvancedView: View {
         return "из ссылки (нет)"
     }
 
+    private var linkTelemostRoomsPlaceholder: String {
+        if let rooms = linkParams?.telemostRooms, !rooms.isEmpty {
+            return "из ссылки: \(rooms)"
+        }
+        return "опц.: ID или https://telemost.yandex.ru/j/…"
+    }
+
     private func vksField(_ label: String, placeholder: String, text: Binding<String>) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(label)
@@ -756,19 +733,31 @@ private struct AdvancedView: View {
             vksFeedback = "Нужно 16 hex-символов shortid."
             return
         }
+        let roomsDraft = vksTelemostRoomsDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !roomsDraft.isEmpty && VKSPreferences.normalizeTelemostRooms(roomsDraft).isEmpty {
+            vksFeedback = "Не удалось распознать комнаты Telemost (нужен ID или URL)."
+            return
+        }
         VKSPreferences.shortIDHex = vksShortIDDraft
         VKSPreferences.wakeDNSOverride = vksWakeDNSDraft
         VKSPreferences.wakeZoneOverride = vksWakeZoneDraft
+        VKSPreferences.telemostRoomsOverride = roomsDraft
         // Re-sync drafts with the normalized persisted values.
-        vksShortIDDraft = ""
-        vksWakeDNSDraft = ""
-        vksWakeZoneDraft = ""
+        vksShortIDDraft = VKSPreferences.shortIDOverride
+        vksWakeDNSDraft = VKSPreferences.wakeDNSOverride
+        vksWakeZoneDraft = VKSPreferences.wakeZoneOverride
+        vksTelemostRoomsDraft = VKSPreferences.telemostRoomsOverride
 
         let blob = activeProfileBlob
-        if !VKSPreferences.isConfigured(profileBlob: blob) {
+        let staticCount = VKSPreferences.staticTelemostRoomURLs(profileBlob: blob).count
+        if !VKSPreferences.shortIDLooksValid(profileBlob: blob) {
             vksFeedback = "Сохранено. Нет shortid в профиле — белые списки не заработают."
+        } else if !VKSPreferences.isConfigured(profileBlob: blob) {
+            vksFeedback = "Сохранено. Укажите зону wake или статические комнаты Telemost."
+        } else if staticCount > 0 {
+            vksFeedback = "Сохранено. Telemost готов (комнат в пуле: \(staticCount))."
         } else {
-            vksFeedback = "Сохранено. Каналов: \(VKSPreferences.providerCount)."
+            vksFeedback = "Сохранено. Telemost готов (через wake DNS)."
         }
         Task { await VPNProfileStore.shared.refreshVKSLadder() }
     }

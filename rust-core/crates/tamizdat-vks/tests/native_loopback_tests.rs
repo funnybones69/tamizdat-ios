@@ -4,19 +4,22 @@
 //!     (both `datachannel` and `vp8channel` KCP carriers!)
 //!   - Full OLC `run_server` <-> `run_client` SOCKS5 TCP tunnel roundtrip over `builtin` loopback
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tamizdat_core::traits::{AsyncDialer, AsyncPacketConn, AsyncStream, ShortIdAuthenticator};
+use tamizdat_vks::beacon_dns::{build_txt_response, decode_qname};
 use tamizdat_vks::client::{run_client, ClientConfig};
 use tamizdat_vks::nativeconn::{
-    native_dial, native_listen, shutdown_native_sessions, IdleTestListener,
+    is_valid_static_room, native_dial, native_dial_ladder, native_listen, shutdown_native_sessions,
+    IdleTestListener,
 };
 use tamizdat_vks::olc::engine::builtin::clear_loopback_room;
 use tamizdat_vks::server::{run_server, ServerHooks};
 use tamizdat_vks::VksConfig;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{watch, Mutex, Notify};
 
 fn native_test_lock() -> &'static Mutex<()> {
@@ -225,57 +228,128 @@ async fn nativeconn_builtin_vp8_kcp_carrier_roundtrip() {
 }
 
 #[tokio::test]
-async fn nativeconn_builtin_sei_kcp_carrier_roundtrip() {
+async fn native_dial_ladder_static_fallback_single_beacon_probe_and_stub_rejection() {
+    // 1. Validate static room acceptance/rejection rules.
+    assert!(!is_valid_static_room("telemost", ""));
+    assert!(!is_valid_static_room("telemost", "stub"));
+    assert!(!is_valid_static_room("telemost", "STUB"));
+    assert!(!is_valid_static_room("telemost", "auto"));
+    assert!(is_valid_static_room(
+        "telemost",
+        "https://telemost.yandex.ru/j/13704628620010"
+    ));
+    assert!(is_valid_static_room("telemost", "13704628620010"));
+    assert!(!is_valid_static_room("telemost", "not-a-valid-room"));
+    assert!(is_valid_static_room("builtin", "room-a"));
+    assert!(!is_valid_static_room("builtin", "stub"));
+
     let _guard = native_test_lock().lock().await;
-    let room = "native-sei-kcp-loopback-room";
-    clear_loopback_room(room);
+    let room_live = "native-ladder-static-fallback-live";
+    clear_loopback_room(room_live);
     shutdown_native_sessions();
 
-    let (stop_tx, stop_rx) = watch::channel(false);
-    let srv_cfg = VksConfig {
-        provider: "builtin".to_owned(),
-        room_url: room.to_owned(),
-        transport: "seichannel".to_owned(),
-        ..Default::default()
-    };
-    let listener = native_listen(srv_cfg, None, stop_rx)
-        .await
-        .expect("sei native_listen");
-
-    let srv_task = tokio::spawn(async move {
-        let mut conn = listener.accept().await.expect("sei accept");
-        let mut buf = [0u8; 4096];
-        let n = conn.read(&mut buf).await.expect("sei srv read");
-        conn.write_all(&buf[..n]).await.expect("sei srv write");
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        listener.close();
-    });
-
-    let cli_cfg = ClientConfig {
+    // 2. Stub-only spec without beacon fails immediately and cleanly.
+    let stub_only = ClientConfig {
         config: VksConfig {
-            provider: "builtin".to_owned(),
-            room_url: room.to_owned(),
-            transport: "seichannel".to_owned(),
+            provider: "telemost".to_owned(),
+            room_url: "stub".to_owned(),
             ..Default::default()
         },
         short_id_hex: "2f480f0ed283d4ab".to_owned(),
         ..Default::default()
     };
-    let mut client_conn = native_dial(cli_cfg).await.expect("sei native_dial");
-    let msg = b"seichannel-h264-kcp-commit-b4eb6d5-ok!";
-    client_conn.write_all(msg).await.expect("sei cli write");
-    let mut got = vec![0u8; msg.len()];
-    client_conn
-        .read_exact(&mut got)
+    assert!(native_dial_ladder(&[stub_only]).await.is_err());
+
+    // 3. Mock UDP beacon returning empty TXT (no room assigned) while counting exact UDP packets.
+    let beacon_sock = UdpSocket::bind("127.0.0.1:0").await.expect("bind beacon");
+    let beacon_addr = beacon_sock.local_addr().expect("beacon addr").to_string();
+    let probes = Arc::new(AtomicUsize::new(0));
+    let probes_srv = Arc::clone(&probes);
+    let beacon_task = tokio::spawn(async move {
+        let mut buf = [0u8; 512];
+        while let Ok((n, peer)) = beacon_sock.recv_from(&mut buf).await {
+            probes_srv.fetch_add(1, Ordering::Relaxed);
+            if let Some((qname, qend)) = decode_qname(&buf[..n], 12) {
+                let parts: Vec<&str> = qname.split('.').collect();
+                if parts.len() >= 3 {
+                    let resp = build_txt_response(&buf[..n], qend, parts[1], parts[2], "", &[]);
+                    let _ = beacon_sock.send_to(&resp, peer).await;
+                }
+            }
+        }
+    });
+
+    // Listen on `room_live` (the second static spec in the ladder).
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let srv_cfg = VksConfig {
+        provider: "builtin".to_owned(),
+        room_url: room_live.to_owned(),
+        transport: "datachannel".to_owned(),
+        ..Default::default()
+    };
+    let listener = native_listen(srv_cfg, None, stop_rx)
         .await
-        .expect("sei cli read");
+        .expect("ladder native_listen");
+    let srv_task = tokio::spawn(async move {
+        let mut conn = listener.accept().await.expect("ladder accept");
+        let mut buf = [0u8; 64];
+        let n = conn.read(&mut buf).await.expect("srv read");
+        conn.write_all(&buf[..n]).await.expect("srv write");
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        listener.close();
+    });
+
+    // Ladder with two specs sharing the same (provider, shortid) and beacon:
+    // spec[0] is `"stub"` (must not be dialed statically), spec[1] is `room_live` (valid static).
+    // Beacon must be queried AT MOST ONCE and ladder must fall back to `room_live`.
+    let ladder = vec![
+        ClientConfig {
+            config: VksConfig {
+                provider: "builtin".to_owned(),
+                room_url: "stub".to_owned(),
+                transport: "datachannel".to_owned(),
+                ..Default::default()
+            },
+            short_id_hex: "2f480f0ed283d4ab".to_owned(),
+            wake_dns_server: beacon_addr.clone(),
+            wake_zone: "w.example.com".to_owned(),
+            ..Default::default()
+        },
+        ClientConfig {
+            config: VksConfig {
+                provider: "builtin".to_owned(),
+                room_url: room_live.to_owned(),
+                transport: "datachannel".to_owned(),
+                ..Default::default()
+            },
+            short_id_hex: "2f480f0ed283d4ab".to_owned(),
+            wake_dns_server: beacon_addr,
+            wake_zone: "w.example.com".to_owned(),
+            ..Default::default()
+        },
+    ];
+
+    let mut conn = native_dial_ladder(&ladder)
+        .await
+        .expect("ladder must fall back to valid static room");
+    assert_eq!(
+        probes.load(Ordering::Relaxed),
+        1,
+        "beacon must be probed at most once per (provider, shortid) in a ladder pass"
+    );
+
+    let msg = b"ladder-static-fallback-ok";
+    conn.write_all(msg).await.expect("write");
+    let mut got = vec![0u8; msg.len()];
+    conn.read_exact(&mut got).await.expect("read");
     assert_eq!(&got, msg);
 
-    client_conn.close();
+    conn.close();
     let _ = stop_tx.send(true);
     let _ = srv_task.await;
+    beacon_task.abort();
     shutdown_native_sessions();
-    clear_loopback_room(room);
+    clear_loopback_room(room_live);
 }
 
 #[tokio::test]

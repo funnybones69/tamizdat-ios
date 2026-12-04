@@ -75,8 +75,7 @@ mod win_runtime {
     use async_trait::async_trait;
     use parking_lot::Mutex;
     use tamizdat_client::{
-        build_transport_dialer, ClientConfig, FragpocTransportConfig, TransportConfig,
-        TransportDialer, TransportMode,
+        build_transport_dialer, ClientConfig, TransportConfig, TransportDialer, TransportMode,
     };
     use tamizdat_core::rtt_probe::RttProbe;
     use tamizdat_routing::os_route::{
@@ -172,18 +171,9 @@ mod win_runtime {
             let mode = TransportMode::parse(&profile.transport).map_err(|e| {
                 io::Error::new(io::ErrorKind::InvalidInput, format!("transport: {e}"))
             })?;
-            let short_id = h2_cfg.master_short_id;
             let tcfg = TransportConfig {
                 mode,
                 h2: h2_cfg,
-                fragpoc: FragpocTransportConfig {
-                    server_addr: server_addr.clone(),
-                    short_id,
-                    secure: profile.fragpoc_secure,
-                    workers: profile.fragpoc_workers.max(0) as usize,
-                    down_window: profile.fragpoc_down_window.max(0) as usize,
-                    ..FragpocTransportConfig::default()
-                },
                 ..TransportConfig::default()
             };
             let dialer = build_transport_dialer(tcfg)
@@ -200,8 +190,6 @@ mod win_runtime {
                 profile.tun.prefix
             };
             let tun_name = "Samizdat".to_string();
-            let is_fragpoc = mode == TransportMode::FragPoc;
-            let udp_policy = profile.fragpoc_udp_policy.trim().to_ascii_lowercase();
             let opts = TunOptions {
                 name: tun_name.clone(),
                 mtu: profile.tun.mtu.max(576),
@@ -210,76 +198,7 @@ mod win_runtime {
                 tun_ip: tun_ip.clone(),
                 tun_prefix,
                 auto_route: true,
-                dial_attempt_timeout: if profile.fragpoc_dial_timeout_ms > 0 {
-                    Duration::from_millis(profile.fragpoc_dial_timeout_ms as u64)
-                } else if is_fragpoc {
-                    Duration::from_millis(4500)
-                } else {
-                    Duration::from_secs(3)
-                },
-                dial_concurrency: if profile.fragpoc_dial_concurrency > 0 {
-                    profile.fragpoc_dial_concurrency as usize
-                } else if is_fragpoc {
-                    6
-                } else {
-                    0
-                },
-                dial_active_concurrency: if profile.fragpoc_active_concurrency > 0 {
-                    profile.fragpoc_active_concurrency as usize
-                } else if is_fragpoc {
-                    48
-                } else {
-                    0
-                },
-                dial_open_interval: if profile.fragpoc_open_interval_ms > 0 {
-                    Duration::from_millis(profile.fragpoc_open_interval_ms as u64)
-                } else if is_fragpoc {
-                    Duration::from_millis(750)
-                } else {
-                    Duration::ZERO
-                },
-                dial_target_cooldown: if profile.fragpoc_target_cooldown_ms > 0 {
-                    Some(Duration::from_millis(
-                        profile.fragpoc_target_cooldown_ms as u64,
-                    ))
-                } else if is_fragpoc {
-                    Some(Duration::from_secs(3))
-                } else {
-                    None
-                },
-                dial_target_cooldown_max: if profile.fragpoc_target_cooldown_max_ms > 0 {
-                    Some(Duration::from_millis(
-                        profile.fragpoc_target_cooldown_max_ms as u64,
-                    ))
-                } else if is_fragpoc {
-                    Some(Duration::from_secs(30))
-                } else {
-                    None
-                },
-                dial_min_attempt_budget: if profile.fragpoc_min_attempt_ms > 0 {
-                    Duration::from_millis(profile.fragpoc_min_attempt_ms as u64)
-                } else if is_fragpoc {
-                    Duration::from_millis(1500)
-                } else {
-                    Duration::ZERO
-                },
-                dial_recovery_threshold: if profile.fragpoc_recovery_threshold > 0 {
-                    profile.fragpoc_recovery_threshold as usize
-                } else if is_fragpoc {
-                    12
-                } else {
-                    0
-                },
-                dial_recovery_backoff: if profile.fragpoc_recovery_backoff_ms > 0 {
-                    Duration::from_millis(profile.fragpoc_recovery_backoff_ms as u64)
-                } else if is_fragpoc {
-                    Duration::from_secs(15)
-                } else {
-                    Duration::ZERO
-                },
-                drop_private_destinations: is_fragpoc,
-                drop_all_udp: is_fragpoc && udp_policy == "off",
-                drop_non_dns_udp: is_fragpoc && (udp_policy.is_empty() || udp_policy == "dns-only"),
+                dial_attempt_timeout: Duration::from_secs(3),
                 ..TunOptions::default()
             };
 

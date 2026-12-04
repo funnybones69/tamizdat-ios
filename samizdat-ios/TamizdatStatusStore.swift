@@ -84,10 +84,10 @@ struct TamizdatStatusSnapshot: Codable, Equatable {
     let desiredUpstream: String
     /// Upstream actually carrying traffic ("h2" / "vks").
     let upstreamKind: String
-    /// VKS ladder carrier state from the status RPC: 1 while the native
+    /// VKS Telemost carrier state from the status RPC: 1 while the native
     /// room transport owns the upstream. Extension-ground-truth.
     let vksRunning: Int
-    /// Comma-separated providers the server asked to re-login ("telemost,mts").
+    /// Comma-separated providers the server asked to re-login (e.g. "telemost").
     let loginRequired: String
 
     static let offline = TamizdatStatusSnapshot(
@@ -304,10 +304,9 @@ final class TamizdatStatusStore: ObservableObject {
 
     /// «Обычный» / «Белые списки» / «Авто» — synced from
     /// `EndpointModeStore.current`.
-    /// Under the whitelist endpoint the carrier is always VKS now
-    /// (VK TURN was removed), so the tile reflects the endpoint
-    /// position; the home-screen status line names the live provider
-    /// separately.
+    /// Under the whitelist endpoint the carrier is Yandex Telemost, so the
+    /// tile reflects the endpoint position while the home-screen status line
+    /// names the carrier separately.
     static func modeLabel(active: EndpointMode) -> String {
         switch active {
         case .primary: return "Обычный"

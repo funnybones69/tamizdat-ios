@@ -20,7 +20,7 @@ use tamizdat_tun::tunengine::{
     last_dns_rtt_ms, last_tcp_dial_ms, CallbackTunDevice, Engine, Options as TunOptions,
     Session as TunSession, TunDevice, TunPacketCounters,
 };
-use tamizdat_vks::beacon_dns::login_required_providers;
+use tamizdat_vks::beacon_dns::{clear_login_required_provider, login_required_providers};
 use tamizdat_vks::credupload::upload_provider_credentials;
 use tamizdat_vks::nativeconn::shutdown_native_sessions;
 
@@ -130,8 +130,6 @@ struct StatsSnapshotJson {
     vks_running: bool,
     #[serde(rename = "vksNativeRunning")]
     vks_native_running: bool,
-    #[serde(rename = "vksOlcRunning")]
-    vks_olc_running: bool,
     #[serde(rename = "loginRequired")]
     login_required: String,
     #[serde(rename = "realShape")]
@@ -266,23 +264,12 @@ impl IosCoreRuntime {
 
         if let Some(vks_cfg) = &parsed.vks {
             if !vks_cfg.specs.trim().is_empty() && !vks_cfg.short_id_hex.trim().is_empty() {
-                if vks_cfg.mode.eq_ignore_ascii_case("olc") {
-                    self.upstream.start_vks_olc(
-                        self.tokio_rt.handle(),
-                        &vks_cfg.specs,
-                        &vks_cfg.short_id_hex,
-                        &vks_cfg.wake_dns,
-                        &vks_cfg.wake_zone,
-                        vks_cfg.listen_port,
-                    )?;
-                } else {
-                    self.upstream.start_vks_native(
-                        &vks_cfg.specs,
-                        &vks_cfg.short_id_hex,
-                        &vks_cfg.wake_dns,
-                        &vks_cfg.wake_zone,
-                    )?;
-                }
+                self.upstream.start_vks_native(
+                    &vks_cfg.specs,
+                    &vks_cfg.short_id_hex,
+                    &vks_cfg.wake_dns,
+                    &vks_cfg.wake_zone,
+                )?;
             }
         }
 
@@ -411,23 +398,12 @@ impl IosCoreRuntime {
         self.upstream.apply_h2_config(&parsed)?;
         if let Some(vks_cfg) = &parsed.vks {
             if !vks_cfg.specs.trim().is_empty() && !vks_cfg.short_id_hex.trim().is_empty() {
-                if vks_cfg.mode.eq_ignore_ascii_case("olc") {
-                    self.upstream.start_vks_olc(
-                        self.tokio_rt.handle(),
-                        &vks_cfg.specs,
-                        &vks_cfg.short_id_hex,
-                        &vks_cfg.wake_dns,
-                        &vks_cfg.wake_zone,
-                        vks_cfg.listen_port,
-                    )?;
-                } else {
-                    self.upstream.start_vks_native(
-                        &vks_cfg.specs,
-                        &vks_cfg.short_id_hex,
-                        &vks_cfg.wake_dns,
-                        &vks_cfg.wake_zone,
-                    )?;
-                }
+                self.upstream.start_vks_native(
+                    &vks_cfg.specs,
+                    &vks_cfg.short_id_hex,
+                    &vks_cfg.wake_dns,
+                    &vks_cfg.wake_zone,
+                )?;
             } else if parsed.upstream_mode == UpstreamMode::Main {
                 self.upstream.stop_vks();
             }
@@ -491,30 +467,6 @@ impl IosCoreRuntime {
         }
     }
 
-    pub fn start_vks_olc(
-        &self,
-        specs: &str,
-        short_id_hex: &str,
-        wake_dns: &str,
-        wake_zone: &str,
-        listen_port: u16,
-    ) -> String {
-        match self.upstream.start_vks_olc(
-            self.tokio_rt.handle(),
-            specs,
-            short_id_hex,
-            wake_dns,
-            wake_zone,
-            listen_port,
-        ) {
-            Ok(addr) => serde_json::json!({ "status": "starting", "addr": addr }).to_string(),
-            Err(e) => {
-                self.set_last_error(&e);
-                serde_json::json!({ "status": "error", "error": e }).to_string()
-            }
-        }
-    }
-
     pub fn stop_vks(&self) -> String {
         self.upstream.stop_vks();
         serde_json::json!({ "status": "stopped" }).to_string()
@@ -522,7 +474,7 @@ impl IosCoreRuntime {
 
     pub fn upload_vks_creds(&self, provider: &str, cookie_header: &str) -> String {
         let upstream = Arc::clone(&self.upstream);
-        let provider = provider.to_string();
+        let provider_owned = provider.to_string();
         let cookie_header = cookie_header.to_string();
         let res = self.run_blocking(async move {
             tokio::time::timeout(
@@ -532,7 +484,7 @@ impl IosCoreRuntime {
                         let up = Arc::clone(&upstream);
                         Box::pin(async move { up.dial_tcp_direct(&addr).await })
                     },
-                    &provider,
+                    &provider_owned,
                     &cookie_header,
                 ),
             )
@@ -540,6 +492,7 @@ impl IosCoreRuntime {
         });
         match res {
             Ok(Ok(())) => {
+                clear_login_required_provider(provider);
                 append_log("info: vks creds upload accepted");
                 String::new()
             }
@@ -623,7 +576,6 @@ impl IosCoreRuntime {
             upstream_mode: self.upstream.upstream_mode().as_str(),
             vks_running: self.upstream.vks_running(),
             vks_native_running: self.upstream.vks_native_running(),
-            vks_olc_running: self.upstream.vks_olc_running(),
             login_required: self.vks_login_required(),
             real_shape: "bulk",
             locked_flows: 0,

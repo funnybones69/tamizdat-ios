@@ -1,6 +1,4 @@
 //! Live multi-transport integration tests for `tamizdat-client`:
-//! - `fragpoc`: `build_transport_dialer(FragPoc)` + `serve_socks5` -> live `fragpoc::Server` (secure AEAD) -> TCP echo
-//! - `vkturn`: `build_transport_dialer(VkTurn, direct=true)` + `serve_socks5` -> live `vkturn::Server` (KCP) -> TCP echo
 //! - `vksnative`: `build_transport_dialer(VksNative)` + `serve_socks5` -> live `vks::native_listen` (builtin) + pre-TLS auth + TLS 1.3 + `tamizdat-h2` -> TCP echo
 //! - `vks`: `build_transport_dialer(Vks)` -> live `vks::server::run_server` (builtin) -> TCP echo
 //! - `tamizdat_client_factory`: verifies `tamizdat-routing` outbound chaining factory integration
@@ -19,19 +17,14 @@ use tamizdat_auth::{
     derive_server_psk, generate_keypair, verify_session_id_exact, SessionId, VERSION_V2,
 };
 use tamizdat_client::{
-    build_transport_dialer, serve_socks5, tamizdat_client_factory, ClientConfig,
-    FragpocTransportConfig, Socks5Config, TransportConfig, TransportMode, VkTurnTransportConfig,
-    VksTransportConfig,
+    build_transport_dialer, serve_socks5, tamizdat_client_factory, ClientConfig, Socks5Config,
+    TransportConfig, TransportMode, VksTransportConfig,
 };
 use tamizdat_core::configurl;
 use tamizdat_core::traits::{AsyncDialer, AsyncPacketConn, AsyncStream, ShortIdAuthenticator};
 use tamizdat_h2::{server as h2_server, H2StreamConn, H2TunnelError};
 use tamizdat_tlshand::{
     extract_session_id, extract_x25519_from_key_share, parse_record_header, TLS_RECORD_HEADER_LEN,
-};
-use tamizdat_transports::fragpoc::{Server as FragpocServer, ServerConfig as FragpocServerConfig};
-use tamizdat_transports::vkturn::{
-    KcpListener, Server as VkTurnServer, ServerConfig as VkTurnServerConfig,
 };
 use tamizdat_vks::nativeconn::{native_listen, shutdown_native_sessions};
 use tamizdat_vks::olc::engine::builtin::clear_loopback_room;
@@ -100,138 +93,6 @@ async fn socks5_roundtrip_echo(proxy_addr: SocketAddr, target: SocketAddr, paylo
         .expect("echo timeout")
         .expect("read echoed");
     assert_eq!(echoed, payload);
-}
-
-#[tokio::test]
-async fn fragpoc_live_loopback_via_build_transport_dialer_and_socks5() {
-    let (echo_addr, echo_task) = spawn_echo_target().await;
-    let short_id = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
-
-    let fp_listener = TcpListener::bind("127.0.0.1:0").await.expect("fp bind");
-    let fp_addr = fp_listener.local_addr().expect("fp addr");
-
-    let handler = Arc::new(move |mut stream, dest: String, _sid| {
-        Box::pin(async move {
-            if let Ok(mut target) = TcpStream::connect(&dest).await {
-                let _ = tokio::io::copy_bidirectional(&mut stream, &mut target).await;
-            }
-        }) as Pin<Box<dyn std::future::Future<Output = ()> + Send>>
-    });
-    let server = FragpocServer::new(FragpocServerConfig {
-        short_id,
-        authorize: None,
-        handler,
-        max_payload: 480,
-        session_ttl: Duration::from_secs(30),
-        session_reap_interval: Duration::from_secs(5),
-        down_read_timeout: Duration::from_secs(2),
-        operation_timeout: Duration::from_secs(10),
-        destination_limit: 4096,
-        port_hint_handler: None,
-    });
-    let (stop_tx, stop_rx) = watch::channel(false);
-    let srv_ref = Arc::clone(&server);
-    let srv_task = tokio::spawn(async move {
-        let _ = srv_ref.serve(fp_listener, stop_rx).await;
-    });
-
-    let dialer = build_transport_dialer(TransportConfig {
-        mode: TransportMode::FragPoc,
-        fragpoc: FragpocTransportConfig {
-            server_addr: fp_addr.to_string(),
-            short_id,
-            secure: true,
-            max_payload: 480,
-            workers: 16,
-            ..FragpocTransportConfig::default()
-        },
-        ..TransportConfig::default()
-    })
-    .expect("build fragpoc dialer");
-    assert_eq!(dialer.mode(), TransportMode::FragPoc);
-
-    let socks_ln = TcpListener::bind("127.0.0.1:0").await.expect("socks bind");
-    let socks_addr = socks_ln.local_addr().expect("socks addr");
-    let socks_task = tokio::spawn(serve_socks5(
-        socks_ln,
-        dialer.clone() as Arc<dyn AsyncDialer>,
-        Socks5Config::default(),
-    ));
-
-    socks5_roundtrip_echo(
-        socks_addr,
-        echo_addr,
-        b"fragpoc-secure-aead-socks5-roundtrip!",
-    )
-    .await;
-
-    socks_task.abort();
-    dialer.close();
-    let _ = stop_tx.send(true);
-    server.close();
-    srv_task.abort();
-    echo_task.abort();
-}
-
-#[tokio::test]
-async fn vkturn_direct_live_loopback_via_build_transport_dialer_and_socks5() {
-    let (echo_addr, echo_task) = spawn_echo_target().await;
-    let short_id = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x01, 0x02];
-
-    let kcp_ln = KcpListener::bind("127.0.0.1:0").await.expect("kcp bind");
-    let kcp_addr = kcp_ln.local_addr();
-
-    let handler = Arc::new(move |mut stream, dest: String, _sid| {
-        Box::pin(async move {
-            if let Ok(mut target) = TcpStream::connect(&dest).await {
-                let _ = tokio::io::copy_bidirectional(&mut stream, &mut target).await;
-            }
-        }) as Pin<Box<dyn std::future::Future<Output = ()> + Send>>
-    });
-    let server = VkTurnServer::new(VkTurnServerConfig {
-        short_id,
-        authorize: None,
-        handler,
-        max_frame_payload: 1150,
-        handshake_timeout: Duration::from_secs(10),
-    });
-    let (stop_tx, stop_rx) = watch::channel(false);
-    let srv_ref = Arc::clone(&server);
-    let srv_task = tokio::spawn(async move {
-        let _ = srv_ref.serve_listener(kcp_ln, stop_rx).await;
-    });
-
-    let dialer = build_transport_dialer(TransportConfig {
-        mode: TransportMode::VkTurn,
-        vkturn: VkTurnTransportConfig {
-            server_addr: kcp_addr.to_string(),
-            short_id,
-            direct: true,
-            workers: 2,
-            max_frame_payload: 1150,
-            connect_timeout: Duration::from_secs(10),
-            ..VkTurnTransportConfig::default()
-        },
-        ..TransportConfig::default()
-    })
-    .expect("build vkturn dialer");
-    assert_eq!(dialer.mode(), TransportMode::VkTurn);
-
-    let socks_ln = TcpListener::bind("127.0.0.1:0").await.expect("socks bind");
-    let socks_addr = socks_ln.local_addr().expect("socks addr");
-    let socks_task = tokio::spawn(serve_socks5(
-        socks_ln,
-        dialer.clone() as Arc<dyn AsyncDialer>,
-        Socks5Config::default(),
-    ));
-
-    socks5_roundtrip_echo(socks_addr, echo_addr, b"vkturn-direct-kcp-mux-socks5-ok!").await;
-
-    socks_task.abort();
-    dialer.close();
-    let _ = stop_tx.send(true);
-    srv_task.abort();
-    echo_task.abort();
 }
 
 /// Replays peeked ClientHello bytes into `tokio-rustls` over any `AsyncStream` (used for `vksnative` test).
@@ -384,7 +245,6 @@ async fn vksnative_builtin_live_loopback_via_build_transport_dialer_and_socks5()
             transport_override: "datachannel".into(),
             ..VksTransportConfig::default()
         },
-        ..TransportConfig::default()
     })
     .expect("build vksnative dialer");
     assert_eq!(dialer.mode(), TransportMode::VksNative);

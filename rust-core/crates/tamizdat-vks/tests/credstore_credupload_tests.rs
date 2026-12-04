@@ -1,5 +1,5 @@
-//! CredStore persistence/rotation, commit `691b321` (Yandex UID + non-rotating MTS session),
-//! TelemostPool, and `InTunnelInterceptor` (`vks-creds.tamizdat.invalid:80`) HTTP roundtrip tests.
+//! CredStore persistence/rotation, headless Yandex Passport cookie refresh,
+//! TelemostPool auto-replenish, and `InTunnelInterceptor` (`vks-creds.tamizdat.invalid:80`) tests.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -11,11 +11,14 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use tamizdat_core::traits::{AsyncStream, InTunnelInterceptor};
-use tamizdat_vks::credstore::{refresh_mts_cookies, CredStore};
+use tamizdat_vks::credstore::{refresh_telemost_cookies, CredStore};
 use tamizdat_vks::credupload::{
     is_creds_upload_target, upload_provider_credentials, CredsUploadHandler, CREDS_UPLOAD_AUTHORITY,
 };
-use tamizdat_vks::telemost_rooms::{mts_get_login_data, telemost_uid_from_cookie, TelemostPool};
+use tamizdat_vks::telemost_rooms::{
+    classify_yandex_refresh_response, probe_telemost_room, telemost_uid_from_cookie,
+    ProviderCredError, TelemostPool,
+};
 use tokio::net::TcpListener;
 
 async fn spawn_mock_http<F>(handler: F) -> (String, tokio::task::JoinHandle<()>)
@@ -64,109 +67,91 @@ fn telemost_uid_extraction_handles_signed_and_legacy_sessions() {
     assert_eq!(telemost_uid_from_cookie("other=12345"), None);
 }
 
-#[tokio::test]
-async fn mts_get_login_data_accepts_non_rotating_and_rotating_sessions() {
-    // Commit 691b321: non-rotating valid LoginData JSON
-    let (url_ok, t1) = spawn_mock_http(|_req| {
-        Response::builder()
-            .status(StatusCode::OK)
-            .header("Content-Type", "application/json")
-            .body(Full::new(Bytes::from_static(
-                br#"{"type":"LoginData","value":{"userId":"account-id"}}"#,
-            )))
-            .expect("resp")
-    })
-    .await;
-    assert!(mts_get_login_data("access=a; refresh=r", Some(&url_ok))
-        .await
-        .is_ok());
-    t1.abort();
+#[test]
+fn classify_yandex_refresh_response_handles_rotation_login_redirect_and_401() {
+    // 302 with rotated Session_id + Location to telemost -> Ok(set_cookies)
+    let rotated = vec![
+        "Session_id=3:1700.5|912050049.new; Domain=.yandex.ru; Expires=Tue, 19 Jan 2038 03:14:07 GMT"
+            .to_owned(),
+        "sessionid2=rot2; Domain=.yandex.ru".to_owned(),
+        "sessar=rot3; Domain=.yandex.ru".to_owned(),
+    ];
+    let ok = classify_yandex_refresh_response(
+        302,
+        Some("https://telemost.yandex.ru/"),
+        rotated.clone(),
+    )
+    .expect("302 rotation must succeed");
+    assert_eq!(ok.len(), 3);
 
-    // Empty JSON without cookie rotation must fail
-    let (url_empty, t2) = spawn_mock_http(|_req| {
-        Response::builder()
-            .status(StatusCode::OK)
-            .header("Content-Type", "application/json")
-            .body(Full::new(Bytes::from_static(b"{}")))
-            .expect("resp")
-    })
-    .await;
-    assert!(mts_get_login_data("access=a; refresh=r", Some(&url_empty))
-        .await
-        .is_err());
-    t2.abort();
+    // 302 back to passport.yandex.ru/auth without rotation -> LoginRequired
+    let login_redir = classify_yandex_refresh_response(
+        302,
+        Some("https://passport.yandex.ru/auth?retpath=https%3A%2F%2Ftelemost.yandex.ru%2F"),
+        Vec::new(),
+    );
+    assert!(matches!(login_redir, Err(ProviderCredError::LoginRequired(_))));
 
-    // Missing userId must fail
-    let (url_nouid, t3) = spawn_mock_http(|_req| {
-        Response::builder()
-            .status(StatusCode::OK)
-            .header("Content-Type", "application/json")
-            .body(Full::new(Bytes::from_static(
-                br#"{"type":"LoginData","value":{}}"#,
-            )))
-            .expect("resp")
-    })
-    .await;
-    assert!(mts_get_login_data("access=a; refresh=r", Some(&url_nouid))
-        .await
-        .is_err());
-    t3.abort();
+    // 401 -> LoginRequired
+    let unauth = classify_yandex_refresh_response(401, None, Vec::new());
+    assert!(matches!(unauth, Err(ProviderCredError::LoginRequired(_))));
 }
 
 #[test]
 fn credstore_load_replace_merge_and_persist() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let y_file = dir.path().join("yandex.txt");
-    let m_file = dir.path().join("mts.json");
+    let y_file = dir.path().join("yandex.json");
 
-    std::fs::write(&y_file, "Session_id=abc.123.456|123; other=x").expect("write y");
     std::fs::write(
-        &m_file,
-        r#"{"cookie_header":"access=a1; refresh=r1","expires":{"access":1700000000}}"#,
+        &y_file,
+        r#"{"cookie_header":"Session_id=abc.123.456|123; sessionid2=s1","expires":{"Session_id":1700000000}}"#,
     )
-    .expect("write m");
+    .expect("write y");
 
     let store = CredStore::new();
     store.load_file("telemost", &y_file).expect("load telemost");
-    store.load_file("mts", &m_file).expect("load mts");
     assert!(store
         .cookie_header("telemost")
         .contains("Session_id=abc.123.456|123"));
-    assert_eq!(store.cookie_header("mts"), "access=a1; refresh=r1");
-    assert!(store.cookie_expiry("mts", "access").is_some());
+    assert!(store.cookie_expiry("telemost", "Session_id").is_some());
 
     // Replace clears login_required and persists JSON envelope
-    store.set_login_required("mts", true);
+    store.set_login_required("telemost", true);
     store
-        .replace("mts", "access=a2; refresh=r2")
+        .replace("telemost", "Session_id=3:1700.5|912050049.v2; sessionid2=s2")
         .expect("replace");
     assert!(store.login_required().is_empty());
 
     let reloaded = CredStore::new();
-    reloaded.load_file("mts", &m_file).expect("reload");
-    assert_eq!(reloaded.cookie_header("mts"), "access=a2; refresh=r2");
+    reloaded.load_file("telemost", &y_file).expect("reload");
+    assert_eq!(
+        reloaded.cookie_header("telemost"),
+        "Session_id=3:1700.5|912050049.v2; sessionid2=s2"
+    );
 
     // MergeCookies updates values and records Expires
     let merged = reloaded
         .merge_cookies(
-            "mts",
+            "telemost",
             &[
-                "access=new_acc; Path=/; Expires=Wed, 21 Oct 2026 07:28:00 GMT".to_owned(),
-                "refresh=new_ref; Path=/; Max-Age=2678400".to_owned(),
+                "Session_id=3:1700.5|912050049.v3; Path=/; Expires=Tue, 19 Jan 2038 03:14:07 GMT"
+                    .to_owned(),
+                "sessar=new_sessar; Path=/; Max-Age=2678400".to_owned(),
             ],
         )
         .expect("merge");
-    assert!(merged.contains("access=new_acc"));
-    assert!(merged.contains("refresh=new_ref"));
-    assert!(reloaded.cookie_expiry("mts", "access").is_some());
-    assert!(reloaded.cookie_expiry("mts", "refresh").is_some());
+    assert!(merged.contains("Session_id=3:1700.5|912050049.v3"));
+    assert!(merged.contains("sessar=new_sessar"));
+    assert!(reloaded.cookie_expiry("telemost", "Session_id").is_some());
+    assert!(reloaded.cookie_expiry("telemost", "sessar").is_some());
 }
 
 #[tokio::test]
-async fn credstore_mts_refresh_rotates_and_marks_login_required_on_failure() {
+async fn credstore_telemost_headless_refresh_rotates_and_marks_login_required_on_expiry() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let m_file = dir.path().join("mts.json");
-    std::fs::write(&m_file, "session=alive; access=old").expect("write");
+    let y_file = dir.path().join("yandex.json");
+    std::fs::write(&y_file, "Session_id=3:1700.5|912050049.alive; sessionid2=s0")
+        .expect("write");
 
     let calls = Arc::new(AtomicUsize::new(0));
     let calls_h = Arc::clone(&calls);
@@ -177,48 +162,122 @@ async fn credstore_mts_refresh_rotates_and_marks_login_required_on_failure() {
             .get("cookie")
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
-        if !ck.contains("session=alive") {
+        if ck.contains(".expired") {
             return Response::builder()
-                .status(StatusCode::FORBIDDEN)
+                .status(StatusCode::FOUND)
+                .header(
+                    "Location",
+                    "https://passport.yandex.ru/auth?retpath=https%3A%2F%2Ftelemost.yandex.ru%2F",
+                )
+                .body(Full::new(Bytes::new()))
+                .expect("resp");
+        }
+        if ck.contains(".unauth") {
+            return Response::builder()
+                .status(StatusCode::UNAUTHORIZED)
                 .body(Full::new(Bytes::new()))
                 .expect("resp");
         }
         Response::builder()
-            .status(StatusCode::OK)
+            .status(StatusCode::FOUND)
+            .header("Location", "https://telemost.yandex.ru/")
             .header(
                 "Set-Cookie",
-                format!("access=acc{n}; Path=/; Max-Age=345600"),
+                format!(
+                    "Session_id=3:1700.5|912050049.rot{n}; Domain=.yandex.ru; Expires=Tue, 19 Jan 2038 03:14:07 GMT"
+                ),
             )
             .header(
                 "Set-Cookie",
-                format!("refresh=ref{n}; Path=/; Max-Age=2678400"),
+                format!("sessionid2=s{n}; Domain=.yandex.ru; Max-Age=2678400"),
             )
-            .body(Full::new(Bytes::from_static(b"{}")))
+            .header(
+                "Set-Cookie",
+                format!("sessar=ar{n}; Domain=.yandex.ru; Max-Age=2678400"),
+            )
+            .body(Full::new(Bytes::new()))
             .expect("resp")
     })
     .await;
 
     let store = CredStore::new();
-    store.load_file("mts", &m_file).expect("load");
-    refresh_mts_cookies(&store, Some(&url)).await;
+    store.load_file("telemost", &y_file).expect("load");
+    refresh_telemost_cookies(&store, Some(&url)).await;
     assert_eq!(calls.load(Ordering::Relaxed), 1);
-    assert!(store.cookie_header("mts").contains("access=acc1"));
+    assert!(store
+        .cookie_header("telemost")
+        .contains("912050049.rot1"));
+    assert!(store.cookie_header("telemost").contains("sessar=ar1"));
     assert!(store.login_required().is_empty());
 
-    // Now break session and ensure login_required flips true
-    store.replace("mts", "session=dead").expect("replace");
-    refresh_mts_cookies(&store, Some(&url)).await;
-    assert_eq!(store.login_required(), vec!["mts".to_owned()]);
+    // Redirect to passport /auth flips login_required
+    store
+        .replace("telemost", "Session_id=3:1700.5|912050049.expired")
+        .expect("replace");
+    refresh_telemost_cookies(&store, Some(&url)).await;
+    assert_eq!(store.login_required(), vec!["telemost".to_owned()]);
+
+    // 401 also flips login_required
+    store
+        .replace("telemost", "Session_id=3:1700.5|912050049.unauth")
+        .expect("replace");
+    assert!(store.login_required().is_empty());
+    refresh_telemost_cookies(&store, Some(&url)).await;
+    assert_eq!(store.login_required(), vec!["telemost".to_owned()]);
     task.abort();
 }
 
 #[tokio::test]
-async fn credupload_in_tunnel_interceptor_roundtrip_telemost_and_mts() {
+async fn telemost_anonymous_probe_and_pool_remove() {
+    let (api_base, task) = spawn_mock_http(|req| {
+        if req.uri().path().contains("alive-room") {
+            Response::builder()
+                .status(StatusCode::OK)
+                .body(Full::new(Bytes::from_static(br#"{"room_id":"r1"}"#)))
+                .expect("resp")
+        } else {
+            Response::builder()
+                .status(StatusCode::NOT_FOUND)
+                .body(Full::new(Bytes::new()))
+                .expect("resp")
+        }
+    })
+    .await;
+
+    assert!(
+        probe_telemost_room("https://telemost.yandex.ru/j/alive-room", Some(&api_base))
+            .await
+            .expect("probe alive")
+    );
+    assert!(
+        !probe_telemost_room("https://telemost.yandex.ru/j/dead-room", Some(&api_base))
+            .await
+            .expect("probe dead")
+    );
+    task.abort();
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let pool_file = dir.path().join("pool.txt");
+    let pool = TelemostPool::new(Some(&pool_file));
+    pool.add("https://telemost.yandex.ru/j/alive-room");
+    pool.add("https://telemost.yandex.ru/j/dead-room");
+    assert_eq!(pool.size(), 2);
+    assert!(pool.remove("https://telemost.yandex.ru/j/dead-room"));
+    assert_eq!(
+        pool.rooms(),
+        vec!["https://telemost.yandex.ru/j/alive-room".to_owned()]
+    );
+}
+
+#[tokio::test]
+async fn credupload_in_tunnel_interceptor_roundtrip_telemost_auto_replenish() {
     assert!(is_creds_upload_target(CREDS_UPLOAD_AUTHORITY));
     assert!(is_creds_upload_target("VKS-CREDS.TAMIZDAT.INVALID.:80"));
     assert!(!is_creds_upload_target("example.com:80"));
 
-    let (tm_url, tm_task) = spawn_mock_http(|req| {
+    let seq = Arc::new(AtomicUsize::new(0));
+    let seq_h = Arc::clone(&seq);
+    let (tm_url, tm_task) = spawn_mock_http(move |req| {
         let ck = req
             .headers()
             .get("cookie")
@@ -232,53 +291,28 @@ async fn credupload_in_tunnel_interceptor_roundtrip_telemost_and_mts() {
                 )))
                 .expect("resp");
         }
+        let n = seq_h.fetch_add(1, Ordering::Relaxed) + 1;
+        let body = format!(r#"{{"uri":"https://telemost.yandex.ru/j/validated-room-{n}"}}"#);
         Response::builder()
             .status(StatusCode::CREATED)
-            .body(Full::new(Bytes::from_static(
-                br#"{"uri":"https://telemost.yandex.ru/j/validated-room-1"}"#,
-            )))
+            .body(Full::new(Bytes::from(body)))
             .expect("resp")
-    })
-    .await;
-
-    let (mts_url, mts_task) = spawn_mock_http(|req| {
-        let ck = req
-            .headers()
-            .get("cookie")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        if ck.contains("good-mts") {
-            Response::builder()
-                .status(StatusCode::OK)
-                .body(Full::new(Bytes::from_static(
-                    br#"{"type":"LoginData","value":{"userId":"180602801"}}"#,
-                )))
-                .expect("resp")
-        } else {
-            Response::builder()
-                .status(StatusCode::FORBIDDEN)
-                .body(Full::new(Bytes::new()))
-                .expect("resp")
-        }
     })
     .await;
 
     let dir = tempfile::tempdir().expect("tempdir");
     let tm_file = dir.path().join("yandex.txt");
-    let mts_file = dir.path().join("mts.txt");
     let pool_file = dir.path().join("pool.txt");
     std::fs::write(&tm_file, "").expect("w");
-    std::fs::write(&mts_file, "").expect("w");
 
     let creds = Arc::new(CredStore::new());
     creds.load_configured_file("telemost", &tm_file);
-    creds.load_configured_file("mts", &mts_file);
-    creds.set_login_required("mts", true);
 
     let pool = Arc::new(TelemostPool::new(Some(&pool_file)));
     let interceptor = Arc::new(
         CredsUploadHandler::new(Arc::clone(&creds), Some(Arc::clone(&pool)))
-            .with_validation_urls(Some(tm_url), Some(mts_url)),
+            .with_target_pool_size(3)
+            .with_validation_url(Some(tm_url)),
     );
     assert!(interceptor.matches_authority(CREDS_UPLOAD_AUTHORITY));
 
@@ -309,7 +343,10 @@ async fn credupload_in_tunnel_interceptor_roundtrip_telemost_and_mts() {
         .is_err());
     assert!(creds.cookie_header("telemost").is_empty());
 
-    // 2. Valid Telemost cookie succeeds, persists, clears login flag, and adds room to pool
+    // 2. Removed provider ("mts") is rejected cleanly
+    assert!(run_upload("mts", "access=old; refresh=r").await.is_err());
+
+    // 3. Valid Telemost cookie succeeds, persists, clears login flag, and auto-replenishes 3 rooms
     run_upload("telemost", "Session_id=3:1700.5|912050049.sig")
         .await
         .expect("telemost upload ok");
@@ -319,18 +356,15 @@ async fn credupload_in_tunnel_interceptor_roundtrip_telemost_and_mts() {
     );
     assert_eq!(
         pool.rooms(),
-        vec!["https://telemost.yandex.ru/j/validated-room-1".to_owned()]
+        vec![
+            "https://telemost.yandex.ru/j/validated-room-1".to_owned(),
+            "https://telemost.yandex.ru/j/validated-room-2".to_owned(),
+            "https://telemost.yandex.ru/j/validated-room-3".to_owned(),
+        ]
     );
     assert!(!creds.login_required().contains(&"telemost".to_owned()));
 
-    // 3. Valid MTS cookie succeeds and clears mts login flag
-    run_upload("mts", "access=good-mts; refresh=r")
-        .await
-        .expect("mts upload ok");
-    assert!(creds.login_required().is_empty());
-
     tm_task.abort();
-    mts_task.abort();
 }
 
 #[tokio::test]

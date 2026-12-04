@@ -42,14 +42,33 @@ pub const DISCOVERY_BUDGET: Duration = Duration::from_secs(30);
 pub const TMZD_HELLO: &[u8; 10] = b"TMZD_HELLO";
 pub const TMZD_SERVER: &[u8; 11] = b"TMZD_SERVER";
 
-/// Returns `true` for KCP-based video carriers (`vp8channel` and `seichannel`).
+/// Returns `true` for KCP-based video carriers (`vp8channel`).
 pub fn kcp_carrier(name: &str) -> bool {
-    matches!(name, "vp8channel" | "seichannel")
+    name == "vp8channel"
 }
 
-/// Commit `b4eb6d5`: both KCP media carriers run client-side with targeted peer confirmation.
+/// Commit `b4eb6d5`: KCP video carrier runs client-side with targeted peer confirmation.
 pub fn auto_confirm_carrier(name: &str) -> bool {
-    matches!(name, "vp8channel" | "seichannel")
+    name == "vp8channel"
+}
+
+/// Returns `true` when `room_url` is a real static room target suitable for direct fallback
+/// (rejecting empty strings and wake-only placeholders like `"stub"` or `"auto"`).
+pub fn is_valid_static_room(provider: &str, room_url: &str) -> bool {
+    let trimmed = room_url.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("stub")
+        || trimmed.eq_ignore_ascii_case("auto")
+    {
+        return false;
+    }
+    if provider == "telemost" {
+        trimmed.starts_with("https://telemost.yandex.ru/j/")
+            || trimmed.starts_with("https://telemost.yandex.com/j/")
+            || trimmed.bytes().all(|b| b.is_ascii_digit())
+    } else {
+        true
+    }
 }
 
 fn send_to(tr: &dyn Transport, peer_id: &str, data: &[u8]) -> io::Result<()> {
@@ -415,7 +434,10 @@ pub fn shutdown_native_sessions() {
     spec_cache().lock().clear();
 }
 
-async fn resolve_wake_spec(cfg: &mut ClientConfig, key: &str) -> bool {
+/// Probes the authoritative DNS wake beacon once (single-flight per `(provider, shortid)`).
+/// Returns `Some((provider, room_url))` when the beacon assigned a non-empty room spec, or `None`
+/// on timeout / transport error / empty TXT spec (leaving caller free to fall back to static rooms).
+async fn query_wake_spec(cfg: &ClientConfig, key: &str) -> Option<(String, String)> {
     let lock = {
         let mut g = spec_wake_locks().lock();
         g.entry(key.to_owned())
@@ -437,15 +459,17 @@ async fn resolve_wake_spec(cfg: &mut ClientConfig, key: &str) -> bool {
             .await
             {
                 Ok((s, _flags)) => {
-                    spec_cache().lock().insert(key.to_owned(), s.clone());
+                    if !s.trim().is_empty() {
+                        spec_cache().lock().insert(key.to_owned(), s.clone());
+                    }
                     s
                 }
                 Err(e) => {
                     tracing::warn!(
-                        "[native] wake beacon for {} failed: {e} (falling back to static room)",
+                        "[native] wake beacon for {} failed: {e} (will fall back to static room if available)",
                         cfg.config.provider
                     );
-                    return true;
+                    return None;
                 }
             }
         }
@@ -457,13 +481,9 @@ async fn resolve_wake_spec(cfg: &mut ClientConfig, key: &str) -> bool {
             cfg.config.provider,
             login_required_providers()
         );
-        return false;
+        return None;
     }
-    if let Some((p, r)) = split_provider_room(&spec) {
-        cfg.config.provider = p;
-        cfg.config.room_url = r;
-    }
-    true
+    split_provider_room(&spec)
 }
 
 async fn acquire_dc_session(cfg: &ClientConfig) -> anyhow::Result<Arc<DcSession>> {
@@ -513,10 +533,8 @@ async fn join_dc_session(cfg: &ClientConfig, cache_key: &str) -> anyhow::Result<
     if auto_confirm_carrier(&tr_name) {
         // Commit b4eb6d5: KCP carriers use one client-side data plane; targeted discovery binds peer.
         on_peer_data = None;
-        match &mut opts {
-            TransportOptions::Vp8(o) => o.auto_confirm_targeted = true,
-            TransportOptions::Sei(o) => o.auto_confirm_targeted = true,
-            _ => {}
+        if let TransportOptions::Vp8(o) = &mut opts {
+            o.auto_confirm_targeted = true;
         }
     }
 
@@ -573,24 +591,58 @@ async fn join_dc_session(cfg: &ClientConfig, cache_key: &str) -> anyhow::Result<
 }
 
 /// Dials a native `DcConn` over the VKS room carrier (`TMZD_HELLO` -> `TMZD_SERVER`).
-pub async fn native_dial(mut cfg: ClientConfig) -> anyhow::Result<DcConn> {
+///
+/// When `wake_dns_server` and `wake_zone` are both set, tries the beacon-assigned room first
+/// and falls back to `cfg.config.room_url` if it is a real static room URL (rejecting placeholders
+/// such as `"stub"`). When beacon fields are empty, dials the static room directly without UDP/53.
+pub async fn native_dial(cfg: ClientConfig) -> anyhow::Result<DcConn> {
+    let has_beacon = !cfg.wake_dns_server.trim().is_empty() && !cfg.wake_zone.trim().is_empty();
     let wake_key = wake_spec_key(&cfg);
-    if !cfg.wake_dns_server.is_empty()
-        && !cfg.wake_zone.is_empty()
-        && !resolve_wake_spec(&mut cfg, &wake_key).await
-    {
+    if has_beacon {
+        if let Some((p, r)) = query_wake_spec(&cfg, &wake_key).await {
+            let mut assigned = cfg.clone();
+            assigned.config.provider = p;
+            assigned.config.room_url = r;
+            match native_dial_room(&assigned, Some(&wake_key)).await {
+                Ok(conn) => return Ok(conn),
+                Err(e) => {
+                    if !is_valid_static_room(&cfg.config.provider, &cfg.config.room_url)
+                        || (assigned.config.provider == cfg.config.provider
+                            && assigned.config.room_url == cfg.config.room_url)
+                    {
+                        return Err(e);
+                    }
+                    tracing::warn!(
+                        "[native] beacon room {}/{} failed ({e}); falling back to static room {}",
+                        assigned.config.provider,
+                        assigned.config.room_url,
+                        cfg.config.room_url
+                    );
+                }
+            }
+        }
+    }
+
+    if !is_valid_static_room(&cfg.config.provider, &cfg.config.room_url) {
         anyhow::bail!(
-            "native dial: no room assigned for {} (login required: {:?})",
+            "native dial: no room assigned for {} and static room {:?} is not dialable (login required: {:?})",
             cfg.config.provider,
+            cfg.config.room_url,
             login_required_providers()
         );
     }
+    native_dial_room(&cfg, None).await
+}
 
-    let sess = match acquire_dc_session(&cfg).await {
+async fn native_dial_room(
+    cfg: &ClientConfig,
+    evict_wake_key: Option<&str>,
+) -> anyhow::Result<DcConn> {
+    let sess = match acquire_dc_session(cfg).await {
         Ok(s) => s,
         Err(e) => {
-            if !cfg.wake_dns_server.is_empty() && !cfg.wake_zone.is_empty() {
-                drop_wake_spec(&wake_key);
+            if let Some(wk) = evict_wake_key {
+                drop_wake_spec(wk);
             }
             return Err(e);
         }
@@ -636,7 +688,7 @@ pub async fn native_dial(mut cfg: ClientConfig) -> anyhow::Result<DcConn> {
     let budget = tokio::time::sleep(DISCOVERY_BUDGET);
     tokio::pin!(budget);
 
-    let key = dc_key(&cfg);
+    let key = dc_key(cfg);
     let tr_name = cfg.config.transport_name();
     let discovered_peer = loop {
         tokio::select! {
@@ -647,8 +699,8 @@ pub async fn native_dial(mut cfg: ClientConfig) -> anyhow::Result<DcConn> {
             _ = &mut budget => {
                 inner.close();
                 evict_dc_session(&key, &sess);
-                if !cfg.wake_dns_server.is_empty() && !cfg.wake_zone.is_empty() {
-                    drop_wake_spec(&wake_key);
+                if let Some(wk) = evict_wake_key {
+                    drop_wake_spec(wk);
                 }
                 anyhow::bail!(
                     "native dial {}: no server in room {} after {:?} (discovery timeout)",
@@ -672,14 +724,63 @@ pub async fn native_dial(mut cfg: ClientConfig) -> anyhow::Result<DcConn> {
 }
 
 /// Dials the first spec in the ladder that succeeds.
+///
+/// Probes the DNS wake beacon at most once per `(provider, shortid)` across the pass;
+/// if a beacon-assigned room fails or UDP/53 is blocked, iterates through all remaining
+/// valid static `room_url` specs without re-querying UDP/53 or overwriting them.
 pub async fn native_dial_ladder(cfgs: &[ClientConfig]) -> anyhow::Result<DcConn> {
-    let mut last_err = None;
+    if cfgs.is_empty() {
+        anyhow::bail!("native ladder: no spec to dial");
+    }
+    let mut last_err: Option<anyhow::Error> = None;
+    let mut tried_rooms: Vec<(String, String)> = Vec::new();
+    let mut probed_beacons: Vec<String> = Vec::new();
+
+    // 1. Try beacon assignment at most once per unique `(provider, shortid)` that has beacon config.
     for cfg in cfgs {
-        match native_dial(cfg.clone()).await {
+        if cfg.wake_dns_server.trim().is_empty() || cfg.wake_zone.trim().is_empty() {
+            continue;
+        }
+        let wk = wake_spec_key(cfg);
+        if probed_beacons.iter().any(|k| k == &wk) {
+            continue;
+        }
+        probed_beacons.push(wk.clone());
+
+        if let Some((p, r)) = query_wake_spec(cfg, &wk).await {
+            tried_rooms.push((p.clone(), r.clone()));
+            let mut assigned = cfg.clone();
+            assigned.config.provider = p;
+            assigned.config.room_url = r;
+            match native_dial_room(&assigned, Some(&wk)).await {
+                Ok(conn) => return Ok(conn),
+                Err(e) => {
+                    tracing::warn!(
+                        "[native] ladder: beacon room {}/{} failed: {e} — falling back to static rooms",
+                        assigned.config.provider,
+                        assigned.config.room_url
+                    );
+                    last_err = Some(e);
+                }
+            }
+        }
+    }
+
+    // 2. Iterate remaining valid static room specs without repeating UDP/53 wake queries.
+    for cfg in cfgs {
+        if !is_valid_static_room(&cfg.config.provider, &cfg.config.room_url) {
+            continue;
+        }
+        let pair = (cfg.config.provider.clone(), cfg.config.room_url.clone());
+        if tried_rooms.iter().any(|p| p == &pair) {
+            continue;
+        }
+        tried_rooms.push(pair);
+        match native_dial_room(cfg, None).await {
             Ok(conn) => return Ok(conn),
             Err(e) => {
                 tracing::warn!(
-                    "[native] ladder: {}/{} failed: {e} — trying next spec",
+                    "[native] ladder: static room {}/{} failed: {e} — trying next spec",
                     cfg.config.provider,
                     cfg.config.room_url
                 );
@@ -687,7 +788,13 @@ pub async fn native_dial_ladder(cfgs: &[ClientConfig]) -> anyhow::Result<DcConn>
             }
         }
     }
-    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("native ladder: no spec to dial")))
+
+    Err(last_err.unwrap_or_else(|| {
+        anyhow::anyhow!(
+            "native ladder: no reachable room (beacon failed/empty and no valid static room; login required: {:?})",
+            login_required_providers()
+        )
+    }))
 }
 
 // ---------------------------------------------------------------------------

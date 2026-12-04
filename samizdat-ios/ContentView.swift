@@ -438,33 +438,27 @@ struct ContentView: View {
     }
 
     private var whitelistSub: String {
-        // Под именем «Белые списки» показываем канал: первый включённый
-        // провайдер в порядке списка. Если shortid нет — прямо говорим
-        // об этом, а не притворяемся, что режим переключился.
         let blob = Self.activeProfileBlob()
         let configured = VKSPreferences.isConfigured(profileBlob: blob)
-        let carrier: String? = {
-            guard configured,
-                  let first = VKSPreferences.providerOrder
-                    .first(where: { VKSPreferences.providerEnabled($0) })
-            else { return nil }
-            return VKSPreferences.providerDisplayName(first)
-        }()
-        let whitelistLine = carrier.map { "Белые списки · \($0)" } ?? "Белые списки"
+        let needsLogin = lampStore.snapshot.loginRequired
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
+            .contains(VKSPreferences.providerID)
+        let whitelistLine = needsLogin
+            ? "Белые списки · \(VKSPreferences.providerDisplayName) (нужен вход)"
+            : "Белые списки · \(VKSPreferences.providerDisplayName)"
 
         switch currentMode {
         case .primary:
             return "Выбрано вручную"
         case .backup:
             guard configured else {
-                return "Белые списки · не настроены (нет shortid)"
+                if !VKSPreferences.shortIDLooksValid(profileBlob: blob) {
+                    return "Белые списки · не настроены (нет shortid)"
+                }
+                return "Белые списки · не настроены (нет зоны или комнат)"
             }
-            switch whitelistStatus {
-            case .error, .noNetwork, .frozen:
-                return "Ошибка определения"
-            default:
-                return whitelistLine
-            }
+            return whitelistLine
         case .auto:
             switch whitelistStatus {
             case .error, .noNetwork, .frozen:

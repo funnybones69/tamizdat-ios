@@ -1,65 +1,47 @@
 import Foundation
 
-/// VKS room-transport settings (tamizdat VKS upstream).
+/// Yandex Telemost VKS room-transport settings (tamizdat native VKS upstream).
 ///
-/// The ladder runs inside the PacketTunnel extension — inside the same
-/// Rust `TamizdatCore` runtime — so the tunnel can route flows directly
-/// through VKS rooms. The main app owns this UI and writes the values into
-/// the App Group; the extension reads them at `startTunnel`, so changes
-/// apply on the next VPN connect (or live via `refreshVKSLadder`).
+/// The native Telemost transport runs inside the PacketTunnel extension —
+/// inside the same Rust `TamizdatCore` runtime — so the tunnel can route flows
+/// directly through Yandex Telemost conference rooms (VP8/KCP over TURN
+/// UDP/TCP/TLS:443). The main app owns the UI and writes overrides into the
+/// App Group; the extension reads them at `startTunnel`, so changes apply on
+/// the next VPN connect (or live via `refreshVKSLadder`).
 ///
 /// Values resolve in this order:
 ///   1. an explicit operator override saved from Settings → Дополнительно
 ///      (empty field = "use the link");
-///   2. the `wakedns` / `wakezone` query params of the active
-///      tamizdat:// profile link (see `SamizdatURLCodec.vksParams`);
+///   2. the `wakedns` / `wakezone` / `telemost` (`vksrooms`) query params of
+///      the active `tamizdat://` profile link (see `SamizdatURLCodec.vksParams`);
 ///   3. `defaultWakeDNS` when neither the override nor the link carries a
 ///      wake DNS server, and a derived wake zone — `w.` + the primary
 ///      profile host's registrable domain (see `derivedWakeZone`) — when
 ///      the link carries no `wakezone`. IP-literal hosts and hosts with
-///      fewer than two labels derive no zone, so the beacon stays off.
+///      fewer than two labels derive no zone.
 ///
 /// The room credential is the profile's shortid — the same identity the H2
 /// tunnel authenticates with. There is no separate VKS wire key: beacon
 /// selectors and the TXT answer are derived from the shortid.
 ///
-/// The room itself is NOT chosen here: the client stores only the
-/// providers — the server creates/assigns the room via the beacon TXT
-/// answer. Provider ORDER (the ladder) is user-controlled: the first
-/// entry is the primary the native transport dials, the rest are
-/// failover candidates.
-///
-/// VKS always uses the H2 profile's server (the native path already
-/// derives pubkey/SNI from the active profile blob), so there is no
-/// server field here.
+/// Static pooled Telemost rooms (from `telemost=`/`vksrooms=` or the App Group
+/// override) allow Telemost to connect even when strict mobile whitelists
+/// block UDP/53 wake queries.
 enum VKSPreferences {
     private static let appGroupID = "group.com.anarki.samizdat-test"
 
     private static let shortIDKey = "tamizdat.vks.shortIDHex"
     private static let wakeDNSKey = "tamizdat.vks.wakeDNS"
     private static let wakeZoneKey = "tamizdat.vks.wakeZone"
-    private static let orderKey = "tamizdat.vks.order"
+    private static let telemostRoomsKey = "tamizdat.vks.telemostRooms"
 
-    /// Fixed local listen port for optional legacy OLC VKS mode.
-    static let listenPort = 11080
+    /// Canonical sole VKS provider id.
+    static let providerID = "telemost"
+    static let providerDisplayName = "Telemost"
 
     /// Default wake DNS server when neither the operator override nor
     /// the profile link carries one.
     static let defaultWakeDNS = "77.88.8.8:53"
-
-    /// All providers the ladder understands, in canonical order.
-    static let allProviders = ["telemost", "jazz", "mts"]
-
-    /// Operator-facing name of a provider id ("telemost" → "Telemost").
-    /// Unknown ids fall back to the raw id.
-    static func providerDisplayName(_ provider: String) -> String {
-        switch provider {
-        case "telemost": return "Telemost"
-        case "jazz":     return "Jazz"
-        case "mts":      return "MTS"
-        default:         return provider
-        }
-    }
 
     private static var defaults: UserDefaults? {
         UserDefaults(suiteName: appGroupID)
@@ -69,52 +51,19 @@ enum VKSPreferences {
     // Nothing deployment-specific is baked into this repository: the
     // master shortid is the per-user identity, and the wake zone
     // identifies the operator's own infrastructure. Fill them in from
-    // Settings → Дополнительно → Параметры VKS (they live in the App
+    // Settings → Дополнительно → Параметры Telemost (they live in the App
     // Group defaults) or pass them via the profile link.
     static let testDefaultShortIDHex = ""
 
-    /// Ladder order — provider ids from `allProviders`. Unknown ids read
-    /// from storage are dropped; missing ones are appended in canonical
-    /// order so every provider always has a slot.
-    static var providerOrder: [String] {
-        get {
-            let stored = defaults?.stringArray(forKey: orderKey) ?? []
-            let known = stored.filter { allProviders.contains($0) }
-            var out = known
-            for p in allProviders where !out.contains(p) {
-                out.append(p)
-            }
-            return out
-        }
-        set {
-            let known = newValue.filter { allProviders.contains($0) }
-            var out = known
-            for p in allProviders where !out.contains(p) {
-                out.append(p)
-            }
-            defaults?.set(out, forKey: orderKey)
-        }
-    }
-
-    /// Per-provider enabled flag. A disabled provider is left out of the
-    /// ladder even when it is first in the order, so a single provider
-    /// can be exercised in isolation.
-    static func providerEnabled(_ provider: String) -> Bool {
-        let key = "tamizdat.vks.\(provider)Enabled"
-        guard let d = defaults, d.object(forKey: key) != nil else { return true }
-        return d.bool(forKey: key)
-    }
-
-    static func setProviderEnabled(_ provider: String, _ value: Bool) {
-        let key = "tamizdat.vks.\(provider)Enabled"
-        defaults?.set(value, forKey: key)
+    /// Explicit operator override for the 16-hex shortid. Empty string means
+    /// "inherit from the active profile link".
+    static var shortIDOverride: String {
+        explicitShortID()
     }
 
     /// The stored override, ignoring empty AND the shipped test placeholder:
     /// a saved placeholder is not an operator choice (the server rejects it
-    /// as "bad shortid"), so it must behave exactly like "unset". Without this,
-    /// merely opening Settings once persists the placeholder over the profile
-    /// identity and every provider beacon is rejected.
+    /// as "bad shortid"), so it must behave exactly like "unset".
     private static func explicitShortID() -> String {
         guard let stored = defaults?.string(forKey: shortIDKey) else { return "" }
         let s = trim(stored).lowercased()
@@ -147,10 +96,10 @@ enum VKSPreferences {
         set { defaults?.set(trim(newValue).lowercased(), forKey: shortIDKey) }
     }
 
-    /// The shortid the VKS provider beacon must carry. Prefers an explicit
-    /// operator override (never the placeholder), then the identity from the
-    /// active profile blob — the extension already holds it, so this works
-    /// even when the App Group mirror was never written.
+    /// The shortid the Telemost beacon and native transport must carry.
+    /// Prefers an explicit operator override (never the placeholder), then
+    /// the identity from the active profile blob — the extension already
+    /// holds it, so this works even when the App Group mirror was never written.
     static func beaconShortIDHex(profileBlob: String?) -> String {
         let explicit = explicitShortID()
         if !explicit.isEmpty { return explicit }
@@ -179,11 +128,20 @@ enum VKSPreferences {
         set { defaults?.set(trim(newValue), forKey: wakeZoneKey) }
     }
 
+    /// Explicit operator override for static Telemost rooms (comma/newline-
+    /// separated numeric IDs, `j/<id>`, or full `https://telemost.yandex.ru/j/<id>`
+    /// URLs). Writing an empty string clears the override (falls back to the
+    /// link's `telemost=`/`vksrooms=` param).
+    static var telemostRoomsOverride: String {
+        get { defaults?.string(forKey: telemostRoomsKey) ?? "" }
+        set { defaults?.set(trim(newValue), forKey: telemostRoomsKey) }
+    }
+
     /// On-demand wake beacon: the DNS server to send the wake query
     /// through (a whitelisted resolver, e.g. "77.88.8.8:53"). Resolution:
     /// explicit override → link's `wakedns` param → `defaultWakeDNS`.
     static func wakeDNS(profileBlob: String?) -> String {
-        let explicit = defaults?.string(forKey: wakeDNSKey) ?? ""
+        let explicit = trim(defaults?.string(forKey: wakeDNSKey) ?? "")
         if !explicit.isEmpty { return explicit }
         if let blob = profileBlob, let params = SamizdatURLCodec.vksParams(from: blob),
            !params.wakeDNS.isEmpty {
@@ -192,12 +150,28 @@ enum VKSPreferences {
         return defaultWakeDNS
     }
 
+    /// Host part (without `:port` or IPv6 brackets) of the resolved wake DNS
+    /// server, used by `PacketTunnelProvider` to pin an excluded route so
+    /// wake queries never loop into `utun`.
+    static func wakeDNSHost(profileBlob: String?) -> String {
+        let raw = wakeDNS(profileBlob: profileBlob)
+        guard !raw.isEmpty else { return "" }
+        if raw.hasPrefix("[") {
+            guard let close = raw.firstIndex(of: "]") else { return "" }
+            return String(raw[raw.index(after: raw.startIndex)..<close])
+        }
+        if let colon = raw.lastIndex(of: ":"), raw.firstIndex(of: ":") == colon {
+            return String(raw[..<colon])
+        }
+        return raw
+    }
+
     /// On-demand wake beacon: the zone the server's NS is authoritative
-    /// for (e.g. "wake.example.com"). Resolution: explicit override →
+    /// for (e.g. "w.example.com"). Resolution: explicit override →
     /// link's `wakezone` param → derived zone (`derivedWakeZone`), so a
     /// profile link alone enables the beacon.
     static func wakeZone(profileBlob: String?) -> String {
-        let explicit = defaults?.string(forKey: wakeZoneKey) ?? ""
+        let explicit = trim(defaults?.string(forKey: wakeZoneKey) ?? "")
         if !explicit.isEmpty { return explicit }
         if let blob = profileBlob, let params = SamizdatURLCodec.vksParams(from: blob),
            !params.wakeZone.isEmpty {
@@ -212,7 +186,7 @@ enum VKSPreferences {
     /// is the last two DNS labels, lowercased, trailing dot stripped
     /// (`sync.ai-archive.ru` → `ai-archive.ru` → zone `w.ai-archive.ru`).
     /// IP-literal hosts and hosts with fewer than two labels yield "" —
-    /// no zone, so the beacon stays disabled exactly as before.
+    /// no zone, so the beacon stays disabled unless static rooms are set.
     static func derivedWakeZone(profileBlob: String?) -> String {
         guard let blob = profileBlob else { return "" }
         let primary = SamizdatURLCodec.split(blob).primary
@@ -223,8 +197,6 @@ enum VKSPreferences {
               var host = components.host?.lowercased() else {
             return ""
         }
-        // `components.host` carries no port and normally drops the
-        // brackets of an IPv6 literal; tolerate both spellings anyway.
         if host.hasPrefix("[") {
             guard let close = host.firstIndex(of: "]") else { return "" }
             host = String(host[host.index(after: host.startIndex)..<close])
@@ -244,29 +216,113 @@ enum VKSPreferences {
         return "w." + labels.suffix(2).joined(separator: ".")
     }
 
-    /// Assembled `provider:room,` ladder spec over the user's order. A
-    /// disabled provider is left out. Beacon-assignment: the client stores
-    /// only the provider — the server creates/assigns the room via the TXT
-    /// answer, so every room slot is the "stub" placeholder the server's
-    /// assignment replaces.
-    static func ladderSpec(profileBlob: String?) -> String {
-        var parts: [String] = []
-        for p in providerOrder where providerEnabled(p) {
-            parts.append("\(p):stub")
+    /// Resolved static Telemost room URLs (`https://telemost.yandex.ru/j/<id>`),
+    /// deduplicated in order. Accepts bare numeric IDs, `j/<id>`, full URLs,
+    /// or `telemost:<url>` strings from either the App Group override or the
+    /// active profile link (`telemost=` / `vksrooms=`).
+    static func staticTelemostRoomURLs(profileBlob: String?) -> [String] {
+        let explicit = trim(defaults?.string(forKey: telemostRoomsKey) ?? "")
+        let rawSource: String
+        if !explicit.isEmpty {
+            rawSource = explicit
+        } else if let blob = profileBlob,
+                  let params = SamizdatURLCodec.vksParams(from: blob),
+                  !params.telemostRooms.isEmpty {
+            rawSource = params.telemostRooms
+        } else {
+            return []
         }
-        return parts.joined(separator: ",")
+        return normalizeTelemostRooms(rawSource)
     }
 
-    static var providerCount: Int {
-        providerOrder.filter { providerEnabled($0) }.count
+    /// Parses and normalizes a comma/whitespace/newline-separated list of
+    /// Telemost rooms into canonical `https://telemost.yandex.ru/j/<id>` URLs.
+    static func normalizeTelemostRooms(_ raw: String) -> [String] {
+        let separators = CharacterSet(charactersIn: ",;\n\r\t ")
+        var seen = Set<String>()
+        var out: [String] = []
+        for token in raw.components(separatedBy: separators) {
+            guard let url = normalizeSingleTelemostRoom(token) else { continue }
+            if seen.insert(url).inserted {
+                out.append(url)
+            }
+        }
+        return out
     }
 
-    /// True when the VKS ladder can be raised: at least one enabled
-    /// provider and a usable user identity. The shortid is the only
-    /// credential; it comes from the profile link (or an explicit
-    /// override), never from a separate shared key.
+    private static func normalizeSingleTelemostRoom(_ raw: String) -> String? {
+        var s = trim(raw)
+        if s.isEmpty { return nil }
+        if s.lowercased().hasPrefix("telemost:") {
+            s = String(s.dropFirst("telemost:".count))
+            s = trim(s)
+        }
+        if s.isEmpty { return nil }
+
+        // Bare numeric conference ID, e.g. "13704628620010".
+        if s.allSatisfy({ $0.isASCII && $0.isNumber }) {
+            return "https://telemost.yandex.ru/j/\(s)"
+        }
+
+        // Relative "j/<id>" or "/j/<id>" shorthand.
+        let trimmedSlash = s.hasPrefix("/") ? String(s.dropFirst()) : s
+        if trimmedSlash.lowercased().hasPrefix("j/") {
+            let id = String(trimmedSlash.dropFirst(2))
+                .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            guard !id.isEmpty, id.allSatisfy({ $0.isASCII && $0.isNumber }) else { return nil }
+            return "https://telemost.yandex.ru/j/\(id)"
+        }
+
+        // Host without scheme, e.g. "telemost.yandex.ru/j/13704628620010".
+        let candidate = s.contains("://") ? s : "https://\(s)"
+        guard let components = URLComponents(string: candidate),
+              let scheme = components.scheme?.lowercased(),
+              scheme == "https" || scheme == "http",
+              let host = components.host?.lowercased(),
+              !host.isEmpty else {
+            return nil
+        }
+        let pathParts = components.path.split(separator: "/", omittingEmptySubsequences: true)
+        if pathParts.count >= 2 && pathParts[0].lowercased() == "j" {
+            let id = String(pathParts[1])
+            if !id.isEmpty && id.allSatisfy({ $0.isASCII && $0.isNumber }) {
+                return "https://\(host)/j/\(id)"
+            }
+        }
+        // Fallback: accept a well-formed telemost URL as-is (trimmed).
+        if host.contains("telemost") && !components.path.isEmpty && components.path != "/" {
+            return candidate
+        }
+        return nil
+    }
+
+    /// Assembled comma-separated `telemost:<room>` spec list passed to Rust
+    /// `tamizdat_ios_start_tunnel` / `tamizdat_ios_start_vks_native`.
+    ///
+    /// - When static Telemost rooms are configured (override or profile link),
+    ///   emits `telemost:https://telemost.yandex.ru/j/<id>,...` so native dial
+    ///   can fall back to real rooms if UDP/53 wake is blocked (or skip wake
+    ///   altogether when `wakeZone` is empty).
+    /// - Otherwise, when `wakeZone` is non-empty, emits `"telemost:stub"` so
+    ///   the server assigns a room via DNS beacon TXT.
+    /// - Returns `""` when neither static rooms nor a wake zone is available.
+    static func telemostSpecs(profileBlob: String?) -> String {
+        let rooms = staticTelemostRoomURLs(profileBlob: profileBlob)
+        if !rooms.isEmpty {
+            return rooms.map { "\(providerID):\($0)" }.joined(separator: ",")
+        }
+        if !wakeZone(profileBlob: profileBlob).isEmpty {
+            return "\(providerID):stub"
+        }
+        return ""
+    }
+
+    /// True when the Telemost whitelist carrier can be raised: a valid 16-hex
+    /// user shortid AND either a wake zone or at least one static room URL.
     static func isConfigured(profileBlob: String?) -> Bool {
-        !ladderSpec(profileBlob: profileBlob).isEmpty && shortIDLooksValid(profileBlob: profileBlob)
+        shortIDLooksValid(profileBlob: profileBlob)
+            && (!wakeZone(profileBlob: profileBlob).isEmpty
+                || !staticTelemostRoomURLs(profileBlob: profileBlob).isEmpty)
     }
 
     /// 16 hex characters — the master-shortid shape the native transport
@@ -278,7 +334,8 @@ enum VKSPreferences {
 
     /// Mirror of the active profile's shortid, written by the main app so
     /// the extension (which cannot reach Keychain) can read the identity.
-    /// Kept here (in VKSPreferences) because it is VKS that consumes it.
+    /// Key name `tamizdat.vkConnectPassword` is preserved verbatim for upgrade
+    /// compatibility with existing installs.
     private static let connectPasswordMirrorKey = "tamizdat.vkConnectPassword"
     private static var connectPasswordMirror: String {
         defaults?.string(forKey: connectPasswordMirrorKey) ?? ""

@@ -1,17 +1,14 @@
 //! Multi-transport dialer dispatch for `tamizdat-client`.
 //!
-//! Unifies all five Tamizdat client transports behind a single reusable
+//! Unifies Tamizdat client transports behind a single reusable
 //! [`TransportDialer`] (implementing both [`tamizdat_core::AsyncDialer`] and
 //! [`tamizdat_routing::outbounds::TamizdatClient`]):
 //! - `h2`: authenticated TLS 1.3 + HTTP/2 connection pool (`Client`)
-//! - `fragpoc`: short-TCP fragmented UP/DOWN transport (`tamizdat_transports::fragpoc::Client`)
-//! - `vkturn`: VK TURN relay + KCP + stream mux (`tamizdat_transports::vkturn::VkTurnClient`)
-//! - `vksnative`: TLS 1.3 + HTTP/2 tunnel carried over a VKS datachannel/video room (`tamizdat_vks::nativeconn`)
+//! - `vksnative`: TLS 1.3 + HTTP/2 tunnel carried over a VKS Telemost video room (`tamizdat_vks::nativeconn`)
 //! - `vks`: legacy olcRTC VKS room ladder (`tamizdat_vks::ladder::run_ladder`) bridged via local SOCKS5
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -19,12 +16,6 @@ use std::time::Duration;
 use async_trait::async_trait;
 use tamizdat_core::{AsyncDialer, AsyncPacketConn, AsyncStream};
 use tamizdat_routing::outbounds::{ClientFactory, RttSnapshot, TamizdatClient};
-use tamizdat_transports::fragpoc::{
-    self, parse_fragpoc_port_pool, ClientConfig as FragpocRawConfig,
-};
-use tamizdat_transports::vkturn::{
-    parse_vkturn_hashes, VkTurnClient, VkTurnClientConfig, DEFAULT_CONNECT_TIMEOUT,
-};
 use tamizdat_vks::client::ClientConfig as VksClientConfig;
 use tamizdat_vks::ladder::{parse_specs, run_ladder};
 use tamizdat_vks::nativeconn::{native_dial, native_dial_ladder};
@@ -40,8 +31,6 @@ use crate::dial::{ClientError, RawDialHook};
 pub enum TransportMode {
     #[default]
     H2,
-    FragPoc,
-    VkTurn,
     Vks,
     VksNative,
 }
@@ -50,12 +39,10 @@ impl TransportMode {
     pub fn parse(raw: &str) -> Result<Self, ClientError> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "" | "h2" => Ok(Self::H2),
-            "fragpoc" => Ok(Self::FragPoc),
-            "vkturn" => Ok(Self::VkTurn),
             "vks" => Ok(Self::Vks),
             "vksnative" => Ok(Self::VksNative),
             other => Err(ClientError::Config(format!(
-                "--transport must be h2, fragpoc, vkturn, vks, or vksnative (got {other:?})"
+                "--transport must be h2, vks, or vksnative (got {other:?})"
             ))),
         }
     }
@@ -63,59 +50,20 @@ impl TransportMode {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::H2 => "h2",
-            Self::FragPoc => "fragpoc",
-            Self::VkTurn => "vkturn",
             Self::Vks => "vks",
             Self::VksNative => "vksnative",
         }
     }
 }
 
-/// Configuration for `-transport fragpoc`.
-#[derive(Clone, Default)]
-pub struct FragpocTransportConfig {
-    pub server_addr: String,
-    pub short_id: [u8; 8],
-    pub secure: bool,
-    pub max_payload: usize,
-    pub workers: usize,
-    pub down_window: usize,
-    pub port_pool: String,
-    pub connect_timeout: Duration,
-    pub operation_timeout: Duration,
-    pub down_poll_timeout: Duration,
-}
-
-/// Configuration for `-transport vkturn`.
-#[derive(Clone, Default)]
-pub struct VkTurnTransportConfig {
-    pub server_addr: String,
-    pub short_id: [u8; 8],
-    pub vk_hashes: String,
-    pub sni: String,
-    pub workers: usize,
-    pub use_udp: bool,
-    pub turn_host: String,
-    pub turn_port: String,
-    pub direct: bool,
-    pub max_frame_payload: usize,
-    pub connect_timeout: Duration,
-    pub session_timeout: Duration,
-    pub turn_user: String,
-    pub turn_pass: String,
-    pub turn_urls: String,
-    pub cred_cache_path: Option<PathBuf>,
-    pub captcha_dir: Option<PathBuf>,
-}
-
 /// Configuration for `-transport vks` and `-transport vksnative`.
 #[derive(Clone, Default)]
 pub struct VksTransportConfig {
-    /// Comma-separated `provider:roomURL` specs (`telemost|wbstream|jitsi|jazz|mts|builtin`).
+    /// Comma-separated `provider:roomURL` specs (`telemost:...`).
     pub spec: String,
     /// 16-hex-char master short ID.
     pub short_id_hex: String,
-    /// Optional provider account token (e.g. WB Stream room owner token).
+    /// Deprecated provider token field (no-op; retained for struct compat).
     pub provider_token: String,
     /// Legacy olcRTC 64-hex wire key (used by `-transport vks`).
     pub key_hex: String,
@@ -127,7 +75,7 @@ pub struct VksTransportConfig {
     pub wake_dns_server: String,
     /// On-demand wake beacon authoritative DNS zone (e.g. `w.example.com`).
     pub wake_zone: String,
-    /// Optional explicit VKS carrier override (`datachannel`, `vp8channel`, `seichannel`, `videochannel`).
+    /// Optional explicit VKS carrier override (`vp8channel`, `datachannel`).
     pub transport_override: String,
     /// Optional DNS server override for VKS signaling lookups.
     pub dns_server: String,
@@ -140,8 +88,6 @@ pub struct VksTransportConfig {
 pub struct TransportConfig {
     pub mode: TransportMode,
     pub h2: ClientConfig,
-    pub fragpoc: FragpocTransportConfig,
-    pub vkturn: VkTurnTransportConfig,
     pub vks: VksTransportConfig,
 }
 
@@ -402,8 +348,6 @@ fn split_host_port(addr: &str) -> io::Result<(String, u16)> {
 
 enum DialerBackend {
     H2(Arc<Client>),
-    FragPoc(Arc<fragpoc::Client>),
-    VkTurn(VkTurnClient),
     VksNative(Arc<Client>),
     Vks(VksSocksDialer),
 }
@@ -445,8 +389,6 @@ impl TransportDialer {
     pub fn close(&self) {
         match &self.backend {
             DialerBackend::H2(c) | DialerBackend::VksNative(c) => c.close(),
-            DialerBackend::FragPoc(c) => c.close(),
-            DialerBackend::VkTurn(c) => c.close(),
             DialerBackend::Vks(c) => c.close(),
         }
     }
@@ -465,11 +407,6 @@ impl AsyncDialer for TransportDialer {
             DialerBackend::H2(c) | DialerBackend::VksNative(c) => {
                 AsyncDialer::dial_tcp(c.as_ref(), addr).await
             }
-            DialerBackend::FragPoc(c) => {
-                let s = c.dial_stream(addr).await?;
-                Ok(Box::new(s))
-            }
-            DialerBackend::VkTurn(c) => c.dial_tcp(addr).await,
             DialerBackend::Vks(c) => {
                 let proxy = c.ensure_started().await?;
                 let stream = socks5_connect(proxy, addr).await?;
@@ -483,11 +420,6 @@ impl AsyncDialer for TransportDialer {
             DialerBackend::H2(c) | DialerBackend::VksNative(c) => {
                 AsyncDialer::dial_udp(c.as_ref(), addr).await
             }
-            DialerBackend::FragPoc(c) => {
-                let p = c.dial_udp_packet(addr).await?;
-                Ok(Box::new(p))
-            }
-            DialerBackend::VkTurn(c) => c.dial_udp(addr).await,
             DialerBackend::Vks(_) => Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "vks legacy olcRTC dialer supports TCP CONNECT only (use vksnative for full UDP)",
@@ -528,7 +460,7 @@ impl TamizdatClient for TransportDialer {
 }
 
 /// Construct a reusable [`TransportDialer`] (`AsyncDialer` + `TamizdatClient`) for any
-/// supported Tamizdat client transport (`h2`, `fragpoc`, `vkturn`, `vks`, `vksnative`).
+/// supported Tamizdat client transport (`h2`, `vks`, `vksnative`).
 pub fn build_transport_dialer(cfg: TransportConfig) -> Result<Arc<TransportDialer>, ClientError> {
     match cfg.mode {
         TransportMode::H2 => {
@@ -540,94 +472,6 @@ pub fn build_transport_dialer(cfg: TransportConfig) -> Result<Arc<TransportDiale
                 server_summary,
                 sni_summary,
                 backend: DialerBackend::H2(client),
-            }))
-        }
-        TransportMode::FragPoc => {
-            if cfg.fragpoc.server_addr.trim().is_empty() {
-                return Err(ClientError::Config(
-                    "--server is required for --transport fragpoc".into(),
-                ));
-            }
-            if cfg.fragpoc.short_id == [0u8; 8] {
-                return Err(ClientError::Config(
-                    "--shortid is required for --transport fragpoc".into(),
-                ));
-            }
-            let dynamic_port_pool = parse_fragpoc_port_pool(&cfg.fragpoc.port_pool)
-                .map_err(|e| ClientError::Config(format!("--fragpoc-port-pool: {e}")))?;
-            let raw_cfg = FragpocRawConfig {
-                server_addr: cfg.fragpoc.server_addr.clone(),
-                short_id: cfg.fragpoc.short_id,
-                secure: cfg.fragpoc.secure,
-                max_payload: cfg.fragpoc.max_payload,
-                workers: cfg.fragpoc.workers,
-                down_window: cfg.fragpoc.down_window,
-                connect_timeout: cfg.fragpoc.connect_timeout,
-                operation_timeout: cfg.fragpoc.operation_timeout,
-                down_poll_timeout: cfg.fragpoc.down_poll_timeout,
-                dynamic_port_pool,
-                dialer: None,
-            };
-            let client = fragpoc::Client::new(raw_cfg)
-                .map_err(|e| ClientError::Config(format!("fragpoc client init: {e}")))?;
-            Ok(Arc::new(TransportDialer {
-                mode: TransportMode::FragPoc,
-                server_summary: cfg.fragpoc.server_addr,
-                sni_summary: String::new(),
-                backend: DialerBackend::FragPoc(client),
-            }))
-        }
-        TransportMode::VkTurn => {
-            if cfg.vkturn.server_addr.trim().is_empty() {
-                return Err(ClientError::Config(
-                    "--server is required for --transport vkturn".into(),
-                ));
-            }
-            if cfg.vkturn.short_id == [0u8; 8] {
-                return Err(ClientError::Config(
-                    "--shortid is required for --transport vkturn".into(),
-                ));
-            }
-            if !cfg.vkturn.direct
-                && cfg.vkturn.vk_hashes.trim().is_empty()
-                && cfg.vkturn.turn_user.trim().is_empty()
-            {
-                return Err(ClientError::Config(
-                    "--vk-hash or --vk-turn-user/--vk-turn-pass required for --transport vkturn unless --vk-direct is set".into(),
-                ));
-            }
-            let connect_timeout = if cfg.vkturn.connect_timeout.is_zero() {
-                DEFAULT_CONNECT_TIMEOUT
-            } else {
-                cfg.vkturn.connect_timeout
-            };
-            let vk_cfg = VkTurnClientConfig {
-                server_addr: cfg.vkturn.server_addr.clone(),
-                short_id: cfg.vkturn.short_id,
-                vk_hashes: parse_vkturn_hashes(&cfg.vkturn.vk_hashes),
-                sni: cfg.vkturn.sni.clone(),
-                workers: cfg.vkturn.workers,
-                use_udp: cfg.vkturn.use_udp,
-                turn_host: cfg.vkturn.turn_host,
-                turn_port: cfg.vkturn.turn_port,
-                direct: cfg.vkturn.direct,
-                max_frame_payload: cfg.vkturn.max_frame_payload,
-                connect_timeout,
-                session_timeout: cfg.vkturn.session_timeout,
-                turn_user: cfg.vkturn.turn_user,
-                turn_pass: cfg.vkturn.turn_pass,
-                turn_urls: parse_vkturn_hashes(&cfg.vkturn.turn_urls),
-                cred_cache_path: cfg.vkturn.cred_cache_path,
-                captcha_dir: cfg.vkturn.captcha_dir,
-                ..VkTurnClientConfig::default()
-            };
-            let client = VkTurnClient::new(vk_cfg)
-                .map_err(|e| ClientError::Config(format!("vkturn client init: {e}")))?;
-            Ok(Arc::new(TransportDialer {
-                mode: TransportMode::VkTurn,
-                server_summary: cfg.vkturn.server_addr,
-                sni_summary: cfg.vkturn.sni,
-                backend: DialerBackend::VkTurn(client),
             }))
         }
         TransportMode::VksNative => {

@@ -94,9 +94,11 @@ Get-ChildItem -Path (Join-Path $SourceDir "crates") -Directory | Sort-Object Nam
     $CopiedCrates.Add($_.Name)
 }
 
+$CopiedVendors = New-Object System.Collections.Generic.List[string]
 Get-ChildItem -Path (Join-Path $SourceDir "vendor") -Directory | Sort-Object Name | ForEach-Object {
     Write-Host "  [copy] vendor/$($_.Name)"
     Copy-TreeFiltered -From $_.FullName -To (Join-Path $DestVendor $_.Name)
+    $CopiedVendors.Add($_.Name)
 }
 
 # Copy root metadata files.
@@ -219,6 +221,7 @@ if (-not (Test-Path $ModuleMapPath)) {
 }
 
 Write-Host ""
-Write-Host "OK — synced $($CopiedCrates.Count) crates + vendor/rustls into $DestDir"
+Write-Host "OK — synced $($CopiedCrates.Count) crates + $($CopiedVendors.Count) vendor crate(s) into $DestDir"
 Write-Host "  Crates: $($CopiedCrates -join ', ')"
+Write-Host "  Vendor: $($CopiedVendors -join ', ')"
 Write-Host "  Header: $HeaderPath"

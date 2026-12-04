@@ -2,7 +2,7 @@
 //! Tamizdat server — 100% CLI & multi-transport parity with Go
 //! `cmd/tamizdat-client/main.go`.
 //!
-//! Supports `-transport h2`, `fragpoc`, `vkturn`, `vks`, and `vksnative`, and
+//! Supports `-transport h2`, `vks`, and `vksnative`, and
 //! accepts both Go single-dash flags (`-server`, `-servername`, `-pubkey`,
 //! `-shortid`, `-listen`, `-transport`, ...) and GNU double-dash flags via
 //! `tamizdat_core::cli_args::normalize_os_args`.
@@ -15,12 +15,10 @@ use anyhow::{bail, Context, Result};
 use clap::Parser;
 use tamizdat_client::{
     build_transport_dialer, run_vks_ladder, serve_http_proxy, serve_socks5, ClientConfig,
-    FragpocTransportConfig, HttpProxyConfig, Socks5Config, TransportConfig, TransportMode,
-    VkTurnTransportConfig, VksTransportConfig,
+    HttpProxyConfig, Socks5Config, TransportConfig, TransportMode, VksTransportConfig,
 };
 use tamizdat_core::cli_args::normalize_os_args;
 use tamizdat_core::AsyncDialer;
-use tamizdat_transports::fragpoc::DEFAULT_WORKERS as FRAGPOC_DEFAULT_WORKERS;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tracing::info;
@@ -59,7 +57,7 @@ struct Cli {
     #[arg(long = "http-listen", default_value = "")]
     http_listen: String,
 
-    /// Transport mode: h2, fragpoc, vkturn, vks, or vksnative.
+    /// Transport mode: h2, vks, or vksnative.
     #[arg(long = "transport", default_value = "h2")]
     transport: String,
 
@@ -117,66 +115,10 @@ struct Cli {
     )]
     debug: bool,
 
-    // --- FragPoC transport flags ---
-    #[arg(long = "fragpoc-workers", default_value_t = FRAGPOC_DEFAULT_WORKERS)]
-    fragpoc_workers: usize,
-    #[arg(long = "fragpoc-down-window", default_value_t = 0)]
-    fragpoc_down_window: usize,
-    #[arg(long = "fragpoc-max-payload", default_value_t = 0)]
-    fragpoc_max_payload: usize,
-    #[arg(long = "fragpoc-port-pool", default_value = "")]
-    fragpoc_port_pool: String,
-    #[arg(
-        long = "fragpoc-secure",
-        default_value_t = false,
-        num_args = 0..=1,
-        default_missing_value = "true",
-        action = clap::ArgAction::Set
-    )]
-    fragpoc_secure: bool,
-
-    // --- VK-TURN transport flags ---
-    #[arg(long = "vk-hash", default_value = "")]
-    vk_hash: String,
-    #[arg(
-        long = "vk-direct",
-        default_value_t = false,
-        num_args = 0..=1,
-        default_missing_value = "true",
-        action = clap::ArgAction::Set
-    )]
-    vk_direct: bool,
-    #[arg(long = "vk-workers", default_value_t = 12)]
-    vk_workers: usize,
-    #[arg(
-        long = "vk-turn-udp",
-        default_value_t = false,
-        num_args = 0..=1,
-        default_missing_value = "true",
-        action = clap::ArgAction::Set
-    )]
-    vk_turn_udp: bool,
-    #[arg(long = "vk-turn-host", default_value = "")]
-    vk_turn_host: String,
-    #[arg(long = "vk-turn-port", default_value = "")]
-    vk_turn_port: String,
-    #[arg(long = "vk-frame", default_value_t = 1150)]
-    vk_frame: usize,
-    #[arg(long = "vk-turn-user", default_value = "")]
-    vk_turn_user: String,
-    #[arg(long = "vk-turn-pass", default_value = "")]
-    vk_turn_pass: String,
-    #[arg(long = "vk-turn-urls", default_value = "")]
-    vk_turn_urls: String,
-    #[arg(long = "vk-creds-cache", default_value = "")]
-    vk_creds_cache: String,
-    #[arg(long = "vk-captcha-dir", default_value = "")]
-    vk_captcha_dir: String,
-
     // --- VKS / VKS-native transport flags ---
     #[arg(long = "vks", default_value = "")]
     vks: String,
-    #[arg(long = "vks-token", default_value = "")]
+    #[arg(long = "vks-token", default_value = "", hide = true)]
     vks_token: String,
     #[arg(long = "vks-key", default_value = "")]
     vks_key: String,
@@ -202,10 +144,6 @@ fn parse_sni_pool(raw: &str) -> Vec<String> {
         .collect()
 }
 
-fn first_sni(raw: &str) -> String {
-    parse_sni_pool(raw).into_iter().next().unwrap_or_default()
-}
-
 fn parse_short_id(raw: &str) -> Result<[u8; 8]> {
     let bytes = hex::decode(raw.trim()).context("--shortid must be hex")?;
     bytes
@@ -218,15 +156,6 @@ fn parse_pubkey(raw: &str) -> Result<[u8; 32]> {
     bytes
         .try_into()
         .map_err(|_| anyhow::anyhow!("--pubkey must be 64 hex chars (32 bytes)"))
-}
-
-fn non_empty_path(raw: &str) -> Option<PathBuf> {
-    let t = raw.trim();
-    if t.is_empty() {
-        None
-    } else {
-        Some(PathBuf::from(t))
-    }
 }
 
 fn build_h2_config(cli: &Cli) -> Result<ClientConfig> {
@@ -291,58 +220,6 @@ fn build_transport_config(cli: &Cli) -> Result<TransportConfig> {
             h2: build_h2_config(cli)?,
             ..TransportConfig::default()
         }),
-        TransportMode::FragPoc => {
-            if cli.server.is_empty() || cli.shortid.is_empty() {
-                bail!("--server and --shortid required for --transport fragpoc");
-            }
-            let short_id = parse_short_id(&cli.shortid)?;
-            Ok(TransportConfig {
-                mode,
-                fragpoc: FragpocTransportConfig {
-                    server_addr: cli.server.clone(),
-                    short_id,
-                    secure: cli.fragpoc_secure,
-                    max_payload: cli.fragpoc_max_payload,
-                    workers: cli.fragpoc_workers,
-                    down_window: cli.fragpoc_down_window,
-                    port_pool: cli.fragpoc_port_pool.clone(),
-                    ..FragpocTransportConfig::default()
-                },
-                ..TransportConfig::default()
-            })
-        }
-        TransportMode::VkTurn => {
-            if cli.server.is_empty() || cli.shortid.is_empty() {
-                bail!("--server and --shortid required for --transport vkturn");
-            }
-            if !cli.vk_direct && cli.vk_hash.trim().is_empty() && cli.vk_turn_user.is_empty() {
-                bail!("--vk-hash or --vk-turn-user/--vk-turn-pass required for --transport vkturn unless --vk-direct is set");
-            }
-            let short_id = parse_short_id(&cli.shortid)?;
-            Ok(TransportConfig {
-                mode,
-                vkturn: VkTurnTransportConfig {
-                    server_addr: cli.server.clone(),
-                    short_id,
-                    vk_hashes: cli.vk_hash.clone(),
-                    sni: first_sni(&cli.servername),
-                    workers: cli.vk_workers,
-                    use_udp: cli.vk_turn_udp,
-                    turn_host: cli.vk_turn_host.clone(),
-                    turn_port: cli.vk_turn_port.clone(),
-                    direct: cli.vk_direct,
-                    max_frame_payload: cli.vk_frame,
-                    connect_timeout: Duration::from_secs(30),
-                    turn_user: cli.vk_turn_user.clone(),
-                    turn_pass: cli.vk_turn_pass.clone(),
-                    turn_urls: cli.vk_turn_urls.clone(),
-                    cred_cache_path: non_empty_path(&cli.vk_creds_cache),
-                    captcha_dir: non_empty_path(&cli.vk_captcha_dir),
-                    ..VkTurnTransportConfig::default()
-                },
-                ..TransportConfig::default()
-            })
-        }
         TransportMode::VksNative => {
             if cli.shortid.is_empty() {
                 bail!("--shortid required for --transport vksnative");
@@ -380,7 +257,6 @@ fn build_transport_config(cli: &Cli) -> Result<TransportConfig> {
                 mode,
                 h2: h2_cfg,
                 vks: build_vks_transport_config(cli),
-                ..TransportConfig::default()
             })
         }
         TransportMode::Vks => {
@@ -559,61 +435,6 @@ mod tests {
 
     #[test]
     fn parses_go_single_dash_flags_for_all_transports() {
-        // FragPoC
-        let fp_cli = Cli::parse_from(normalize_os_args([
-            "tamizdat-client".into(),
-            "-transport".into(),
-            "fragpoc".into(),
-            "-server".into(),
-            "10.0.0.1:31500".into(),
-            "-shortid".into(),
-            SIDHEX.into(),
-            "-fragpoc-workers".into(),
-            "32".into(),
-            "-fragpoc-down-window".into(),
-            "4".into(),
-            "-fragpoc-max-payload".into(),
-            "220".into(),
-            "-fragpoc-port-pool".into(),
-            "31510-31515,31520".into(),
-            "-fragpoc-secure".into(),
-        ]));
-        let fp_cfg = build_transport_config(&fp_cli).expect("fragpoc config");
-        assert_eq!(fp_cfg.mode, TransportMode::FragPoc);
-        assert!(fp_cfg.fragpoc.secure);
-        assert_eq!(fp_cfg.fragpoc.workers, 32);
-        assert_eq!(fp_cfg.fragpoc.max_payload, 220);
-        assert_eq!(fp_cfg.fragpoc.port_pool, "31510-31515,31520");
-
-        // VK-TURN
-        let vk_cli = Cli::parse_from(normalize_os_args([
-            "tamizdat-client".into(),
-            "-transport".into(),
-            "vkturn".into(),
-            "-server".into(),
-            "10.0.0.1:3478".into(),
-            "-shortid".into(),
-            SIDHEX.into(),
-            "-vk-hash".into(),
-            "hash1,hash2".into(),
-            "-vk-workers".into(),
-            "8".into(),
-            "-vk-turn-udp".into(),
-            "-vk-frame".into(),
-            "1100".into(),
-            "-vk-creds-cache".into(),
-            "/tmp/vk.json".into(),
-        ]));
-        let vk_cfg = build_transport_config(&vk_cli).expect("vkturn config");
-        assert_eq!(vk_cfg.mode, TransportMode::VkTurn);
-        assert!(vk_cfg.vkturn.use_udp);
-        assert_eq!(vk_cfg.vkturn.workers, 8);
-        assert_eq!(vk_cfg.vkturn.max_frame_payload, 1100);
-        assert_eq!(
-            vk_cfg.vkturn.cred_cache_path,
-            Some(PathBuf::from("/tmp/vk.json"))
-        );
-
         // VKS Native (no -servername required, matching Go)
         let vn_cli = Cli::parse_from(normalize_os_args([
             "tamizdat-client".into(),
@@ -624,7 +445,7 @@ mod tests {
             "-pubkey".into(),
             PUBHEX.into(),
             "-vks".into(),
-            "telemost:https://telemost.yandex.ru/j/123,mts:https://my.mts-link.ru/j/456".into(),
+            "telemost:https://telemost.yandex.ru/j/123".into(),
             "-vks-wake-dns".into(),
             "77.88.8.8:53".into(),
             "-vks-wake-zone".into(),

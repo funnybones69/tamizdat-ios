@@ -100,10 +100,10 @@ enum SamizdatURLCodec {
         return primary + sep + "backup=" + encoded
     }
 
-    /// Extract the peer tuple used by VK TURN from the Main H2 URI only:
-    /// server comes from the primary tamizdat:// URI authority, password
-    /// comes from that URI's shortid. Backup/Whitelist URI is deliberately
-    /// ignored; TURN uses the user's normal Main server identity.
+    /// Extract the peer tuple used by Telemost VKS from the Main H2 URI only:
+    /// server comes from the primary tamizdat:// URI authority, shortID
+    /// comes from that URI's userinfo/shortid. Backup/Whitelist URI is
+    /// deliberately ignored; Telemost VKS uses the user's normal Main server identity.
     static func h2PeerConfig(from combined: String) -> H2PeerConfig? {
         let primary = split(combined).primary.trimmingCharacters(in: .whitespacesAndNewlines)
         return h2PeerConfigFromSingleURL(primary)
@@ -156,24 +156,27 @@ enum SamizdatURLCodec {
     }
 }
 
-/// Optional VKS parameters carried by the tamizdat:// profile link:
+/// Optional Telemost VKS parameters carried by the tamizdat:// profile link:
 ///   - `wakedns`   — host:port of the whitelisted resolver for the
 ///                   on-demand wake beacon (e.g. 77.88.8.8:53);
-///   - `wakezone`  — DNS zone the wake server's NS is authoritative for.
-/// Both are optional; a link carrying neither relies on the manual
-/// overrides in Settings → Дополнительно → Параметры VKS. The shortid in
+///   - `wakezone`  — DNS zone the wake server's NS is authoritative for;
+///   - `telemost` / `vksrooms` — optional comma-separated static Telemost
+///                   room URLs or numeric IDs for UDP/53-free fallback.
+/// All are optional; a link carrying none relies on defaults or manual
+/// overrides in Settings → Дополнительно → Параметры Telemost. The shortid in
 /// the URL's user part (or `shortid` query param) is the only credential;
 /// any legacy shared-key query param is ignored.
 extension SamizdatURLCodec {
     struct VKSParams: Equatable {
         let wakeDNS: String
         let wakeZone: String
+        let telemostRooms: String
     }
 
-    /// Parses the optional `wakedns` / `wakezone` query params from the
-    /// PRIMARY tamizdat:// URL of a combined blob. Returns nil when the
-    /// blob is not parseable; an all-empty VKSParams when the link carries
-    /// neither param.
+    /// Parses the optional `wakedns` / `wakezone` / `telemost` (`vksrooms`)
+    /// query params from the PRIMARY tamizdat:// URL of a combined blob.
+    /// Returns nil when the blob is not parseable; an all-empty VKSParams
+    /// when the link carries none of those params.
     static func vksParams(from combined: String) -> VKSParams? {
         let primary = split(combined).primary.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let components = URLComponents(string: primary),
@@ -185,9 +188,11 @@ extension SamizdatURLCodec {
             (components.queryItems?.first { $0.name.lowercased() == name }?.value ?? "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
         }
+        let rooms = param("telemost")
         return VKSParams(
             wakeDNS: param("wakedns"),
-            wakeZone: param("wakezone")
+            wakeZone: param("wakezone"),
+            telemostRooms: rooms.isEmpty ? param("vksrooms") : rooms
         )
     }
 }

@@ -7,12 +7,10 @@ use std::time::Duration;
 
 use tamizdat_core::rtt_probe::RttProbe;
 use tamizdat_tun::desktop::{
-    classify_connection_log, fingerprint_physical_network, load_tray_config,
-    load_wgturn_creds_file, on_ready_hit, parse_go_duration, parse_so_mark,
-    parse_turn_url_metadata, parse_wgturn_creds_json, save_active_profile, save_wgturn_creds,
-    short_network_fingerprint, spawn_expvar_server, ConnectionLogSignal, ExpvarExtras, LogRing,
-    NodeRoutingProxyClient, PhysicalAdapterSnapshot, PidFileGuard, RotatingLogWriter,
-    TurnServerMeta, WgTurnCredentials, WgTurnProxyClient, WgTurnProxyConfig,
+    classify_connection_log, fingerprint_physical_network, load_tray_config, on_ready_hit,
+    parse_go_duration, parse_so_mark, save_active_profile, short_network_fingerprint,
+    spawn_expvar_server, ConnectionLogSignal, ExpvarExtras, LogRing, NodeRoutingProxyClient,
+    PhysicalAdapterSnapshot, PidFileGuard, RotatingLogWriter,
 };
 use tamizdat_tun::tunengine::options::{FlowRequest, NetworkKind, RequestProxyClient};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -29,16 +27,14 @@ fn tray_multi_profile_config_and_active_state_persistence() {
         "tamizdat://1.1.1.1:443/?sni=ya.ru&pubkey={TEST_PUB}&shortid={TEST_SID}&fp=chrome&transport=h2"
     );
     let uri2 = format!(
-        "tamizdat://2.2.2.2:443/?sni=vk.com&pubkey={TEST_PUB}&shortid={TEST_SID}&transport=fragpoc&fragpoc_workers=80&fragpoc_secure=true&fragpoc_udp_policy=dns-only&bypass_routes=api.openai.com,ya.ru&tun_mtu=1400"
+        "tamizdat://2.2.2.2:443/?sni=vk.com&pubkey={TEST_PUB}&shortid={TEST_SID}&transport=h2&bypass_routes=api.openai.com,ya.ru&tun_mtu=1400"
     );
     std::fs::write(&cfg_path, format!("# comment\n{uri1}\n\n{uri2}\n")).unwrap();
 
     let cfg = load_tray_config(&cfg_path).unwrap();
     assert_eq!(cfg.profiles.len(), 2);
     assert_eq!(cfg.active_index, 0);
-    assert_eq!(cfg.profiles[1].transport, "fragpoc");
-    assert_eq!(cfg.profiles[1].fragpoc_workers, 80);
-    assert!(cfg.profiles[1].fragpoc_secure);
+    assert_eq!(cfg.profiles[1].transport, "h2");
     assert_eq!(
         cfg.profiles[1].bypass_routes,
         vec!["api.openai.com", "ya.ru"]
@@ -107,7 +103,7 @@ fn logring_and_rotating_log_writer() {
 }
 
 #[test]
-fn wgturn_proxy_creds_somark_pidfile_and_durations() {
+fn linux_helpers_somark_pidfile_and_durations() {
     assert_eq!(parse_so_mark("0x42").unwrap(), 0x42);
     assert_eq!(parse_so_mark("157").unwrap(), 157);
     assert_eq!(parse_so_mark("0").unwrap(), 0);
@@ -121,43 +117,8 @@ fn wgturn_proxy_creds_somark_pidfile_and_durations() {
     assert_eq!(parse_go_duration("5m").unwrap(), Duration::from_secs(300));
     assert!(parse_go_duration("-1s").is_err());
 
-    let (meta, addr) = parse_turn_url_metadata("turns:193.203.43.11:19302?transport=tcp").unwrap();
-    assert_eq!(addr, "193.203.43.11:19302");
-    assert_eq!(meta.scheme, "turns");
-    assert_eq!(meta.transport, "tcp");
-
-    let dir = tempfile::tempdir().unwrap();
-    let cache = dir.path().join("vkturn-creds.json");
-    let creds = WgTurnCredentials {
-        user: "u1".into(),
-        pass: "p1".into(),
-        turn_urls: vec!["193.203.43.11:19302".into()],
-        turn_servers: vec![TurnServerMeta {
-            host: "193.203.43.11".into(),
-            port: 19302,
-            scheme: "turn".into(),
-            transport: "tcp".into(),
-        }],
-        lifetime_sec: 1800,
-    };
-    save_wgturn_creds(&cache, &["hash-a".into()], &creds).unwrap();
-    let loaded = load_wgturn_creds_file(&cache).unwrap();
-    assert_eq!(loaded.user, "u1");
-    assert_eq!(loaded.turn_urls, vec!["193.203.43.11:19302"]);
-
-    // Expired cache must be rejected
-    let expired_json = br#"{
-        "username":"u1","password":"p1",
-        "turn_servers":["1.2.3.4:3478"],
-        "expires_at":"2020-01-01T00:00:00Z"
-    }"#;
-    let (_, exp) = parse_wgturn_creds_json(expired_json).unwrap();
-    assert!(exp.is_some());
-    let exp_path = dir.path().join("expired.json");
-    std::fs::write(&exp_path, expired_json).unwrap();
-    assert!(load_wgturn_creds_file(&exp_path).is_err());
-
     // PID file guard writes and removes on Drop
+    let dir = tempfile::tempdir().unwrap();
     let pid_path = dir.path().join("test.pid");
     {
         let _g = PidFileGuard::create(&pid_path).unwrap();
@@ -198,53 +159,6 @@ async fn expvar_http_server_serves_debug_vars_json() {
     assert_eq!(v["tamizdat_transport"], "h2");
     assert!(v["cmdline"].is_array());
     handle.abort();
-}
-
-#[tokio::test]
-async fn wgturn_proxy_client_writes_degraded_state_when_creds_missing_without_vk_hash() {
-    let dir = tempfile::tempdir().unwrap();
-    let state_path = dir.path().join("wgturn-state.json");
-    let bad_cache = dir.path().join("missing-creds.json");
-    let cfg = WgTurnProxyConfig {
-        peer_addr: "127.0.0.1:443".into(),
-        cred_cache: Some(bad_cache),
-        state_path: state_path.clone(),
-        startup_wait: Duration::from_secs(2),
-        ..WgTurnProxyConfig::default()
-    };
-    let err = WgTurnProxyClient::start(cfg)
-        .await
-        .err()
-        .expect("missing cache without vk_hashes must fail");
-    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
-    let raw = std::fs::read_to_string(&state_path).expect("state file written");
-    let val: serde_json::Value = serde_json::from_str(&raw).expect("valid state JSON");
-    assert_eq!(val["state"], "degraded");
-    assert_eq!(val["last_error"], "creds");
-}
-
-#[test]
-fn wgturn_creds_file_clamps_lifetime_to_remaining_expiry() {
-    let dir = tempfile::tempdir().unwrap();
-    let cache = dir.path().join("short-ttl.json");
-    let exp = time::OffsetDateTime::now_utc() + time::Duration::seconds(180);
-    let exp_str = exp
-        .format(&time::format_description::well_known::Rfc3339)
-        .unwrap();
-    let payload = serde_json::json!({
-        "username": "u1",
-        "password": "p1",
-        "turn_servers": ["1.2.3.4:3478"],
-        "lifetime_sec": 3600,
-        "expires_at": exp_str,
-    });
-    std::fs::write(&cache, serde_json::to_vec(&payload).unwrap()).unwrap();
-    let loaded = load_wgturn_creds_file(&cache).unwrap();
-    assert!(
-        loaded.lifetime_sec > 0 && loaded.lifetime_sec <= 185,
-        "expected lifetime_sec clamped near 180s, got {}",
-        loaded.lifetime_sec
-    );
 }
 
 #[tokio::test]

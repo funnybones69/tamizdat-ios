@@ -20,10 +20,11 @@ use tamizdat_core::traits::{AsyncStream, InTunnelInterceptor};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::credstore::{valid_cred_provider, CredStore};
-use crate::telemost_rooms::{create_telemost_room, mts_get_login_data, TelemostPool};
+use crate::telemost_rooms::{create_telemost_room, TelemostPool};
 
 pub const CREDS_UPLOAD_AUTHORITY: &str = "vks-creds.tamizdat.invalid:80";
 pub const MAX_CREDS_UPLOAD_BYTES: usize = 16 * 1024;
+pub const DEFAULT_TARGET_POOL_SIZE: usize = 5;
 
 /// Checks whether a CONNECT authority targets `vks-creds.tamizdat.invalid` (any port).
 pub fn is_creds_upload_target(addr: &str) -> bool {
@@ -40,12 +41,12 @@ pub fn is_creds_upload_target(addr: &str) -> bool {
         .eq_ignore_ascii_case("vks-creds.tamizdat.invalid")
 }
 
-/// HTTP/1.1 in-tunnel interceptor for `POST /creds/<provider>` on `vks-creds.tamizdat.invalid:80`.
+/// HTTP/1.1 in-tunnel interceptor for `POST /creds/telemost` on `vks-creds.tamizdat.invalid:80`.
 pub struct CredsUploadHandler {
     creds: Arc<CredStore>,
     pool: Option<Arc<TelemostPool>>,
     telemost_url_override: Option<String>,
-    mts_url_override: Option<String>,
+    target_pool_size: usize,
 }
 
 impl CredsUploadHandler {
@@ -54,18 +55,20 @@ impl CredsUploadHandler {
             creds,
             pool,
             telemost_url_override: None,
-            mts_url_override: None,
+            target_pool_size: DEFAULT_TARGET_POOL_SIZE,
         }
     }
 
-    /// Configures offline validation URL overrides (used by tests).
-    pub fn with_validation_urls(
-        mut self,
-        telemost_url: Option<String>,
-        mts_url: Option<String>,
-    ) -> Self {
+    /// Configures target reusable Telemost pool size replenished after a successful upload
+    /// (typically `min(max_rooms, 5)` when `max_rooms > 0`).
+    pub fn with_target_pool_size(mut self, target_pool_size: usize) -> Self {
+        self.target_pool_size = target_pool_size;
+        self
+    }
+
+    /// Configures offline validation URL override (used by tests).
+    pub fn with_validation_url(mut self, telemost_url: Option<String>) -> Self {
         self.telemost_url_override = telemost_url;
-        self.mts_url_override = mts_url;
         self
     }
 
@@ -101,7 +104,7 @@ impl CredsUploadHandler {
         if !valid_cred_provider(&provider) {
             return Self::json_reply(
                 false,
-                &format!("unknown provider {provider:?} (want telemost or mts)"),
+                &format!("unknown provider {provider:?} (want telemost)"),
             );
         }
 
@@ -146,6 +149,41 @@ impl CredsUploadHandler {
                     Ok(Ok(room_url)) => {
                         if let Some(pool) = &self.pool {
                             pool.add(&room_url);
+                            // Auto-replenish pool up to `target_pool_size` (capped at 5).
+                            let want = self.target_pool_size.min(DEFAULT_TARGET_POOL_SIZE);
+                            while pool.size() < want {
+                                match tokio::time::timeout(
+                                    Duration::from_secs(15),
+                                    create_telemost_room(
+                                        &cookie_header,
+                                        self.telemost_url_override.as_deref(),
+                                    ),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(extra_url)) => {
+                                        let before = pool.size();
+                                        pool.add(&extra_url);
+                                        if pool.size() == before {
+                                            break;
+                                        }
+                                    }
+                                    Ok(Err(e)) => {
+                                        tracing::warn!(
+                                            "vks creds upload: pool replenish stopped at {}/{want}: {e}",
+                                            pool.size()
+                                        );
+                                        break;
+                                    }
+                                    Err(_) => {
+                                        tracing::warn!(
+                                            "vks creds upload: pool replenish timed out at {}/{want}",
+                                            pool.size()
+                                        );
+                                        break;
+                                    }
+                                }
+                            }
                         }
                         tracing::info!(
                             "vks creds upload: telemost validated (room created, {} chars)",
@@ -163,27 +201,6 @@ impl CredsUploadHandler {
                     Err(_) => {
                         self.creds.set_login_required("telemost", true);
                         return Self::json_reply(false, "telemost validation failed: timeout");
-                    }
-                }
-            }
-            "mts" => {
-                match tokio::time::timeout(
-                    Duration::from_secs(25),
-                    mts_get_login_data(&cookie_header, self.mts_url_override.as_deref()),
-                )
-                .await
-                {
-                    Ok(Ok(_)) => {
-                        tracing::info!("vks creds upload: mts validated (GetLoginData 200)");
-                    }
-                    Ok(Err(e)) => {
-                        tracing::warn!("vks creds upload: mts validation failed: {e}");
-                        self.creds.set_login_required("mts", true);
-                        return Self::json_reply(false, &format!("mts validation failed: {e}"));
-                    }
-                    Err(_) => {
-                        self.creds.set_login_required("mts", true);
-                        return Self::json_reply(false, "mts validation failed: timeout");
                     }
                 }
             }
@@ -208,7 +225,7 @@ impl InTunnelInterceptor for CredsUploadHandler {
             creds: Arc::clone(&self.creds),
             pool: self.pool.clone(),
             telemost_url_override: self.telemost_url_override.clone(),
-            mts_url_override: self.mts_url_override.clone(),
+            target_pool_size: self.target_pool_size,
         });
         let io = TokioIo::new(stream);
         let svc = service_fn(move |req| {
@@ -234,7 +251,7 @@ where
     F: FnOnce(String) -> Pin<Box<dyn Future<Output = io::Result<Box<dyn AsyncStream>>> + Send>>,
 {
     if !valid_cred_provider(provider) {
-        anyhow::bail!("vks upload: unknown provider {provider:?} (want telemost or mts)");
+        anyhow::bail!("vks upload: unknown provider {provider:?} (want telemost)");
     }
     if cookie_header.trim().is_empty() {
         anyhow::bail!("vks upload: empty cookie header");

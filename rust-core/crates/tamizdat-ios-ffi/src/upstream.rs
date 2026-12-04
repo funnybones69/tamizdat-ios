@@ -1,9 +1,9 @@
-//! Hot-swappable upstream router (`Main` H2 / `Vks` Native & OLC) and flow
+//! Hot-swappable upstream router (`Main` H2 / `Vks` Native Telemost) and flow
 //! cancellation tracker for iOS NetworkExtension memory-pressure protection.
 
 use std::future::Future;
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicI64, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
@@ -17,11 +17,9 @@ use tamizdat_core::traits::{AsyncDialer, AsyncPacketConn, AsyncStream};
 use tamizdat_h2::client::H2ClientConfig;
 use tamizdat_tun::tunengine::{FlowRequest, RequestProxyClient};
 use tamizdat_vks::client::ClientConfig as VksClientConfig;
-use tamizdat_vks::ladder::{parse_specs, run_ladder};
+use tamizdat_vks::ladder::parse_specs;
 use tamizdat_vks::nativeconn::{native_dial_ladder, shutdown_native_sessions};
-use tamizdat_vks::watch::derive_wire_key;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::net::TcpStream;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::watch;
 
 use crate::config::{ParsedTunnelConfig, UpstreamMode};
@@ -258,12 +256,6 @@ impl AsyncPacketConn for TrackedPacketConn {
     }
 }
 
-/// Running legacy OLC VKS ladder state.
-struct VksOlcState {
-    stop_tx: watch::Sender<bool>,
-    addr: String,
-}
-
 /// Active VKS native client record.
 struct VksNativeState {
     client: Arc<Client>,
@@ -278,7 +270,6 @@ pub struct SwitchableUpstream {
     h2_client: Mutex<Option<Arc<Client>>>,
     active_config: Mutex<Option<ParsedTunnelConfig>>,
     vks_native: Mutex<Option<VksNativeState>>,
-    vks_olc: Mutex<Option<VksOlcState>>,
     vks_carrier_ready_at_nanos: AtomicI64,
     notification_hook: Mutex<Option<NotificationHook>>,
     flows: Arc<FlowRegistry>,
@@ -291,7 +282,6 @@ impl SwitchableUpstream {
             h2_client: Mutex::new(None),
             active_config: Mutex::new(None),
             vks_native: Mutex::new(None),
-            vks_olc: Mutex::new(None),
             vks_carrier_ready_at_nanos: AtomicI64::new(0),
             notification_hook: Mutex::new(notification_hook),
             flows: Arc::new(FlowRegistry::new()),
@@ -326,12 +316,8 @@ impl SwitchableUpstream {
         self.vks_native.lock().is_some()
     }
 
-    pub fn vks_olc_running(&self) -> bool {
-        self.vks_olc.lock().is_some()
-    }
-
     pub fn vks_running(&self) -> bool {
-        self.vks_native_running() || self.vks_olc_running()
+        self.vks_native_running()
     }
 
     pub fn within_vks_warmup(&self, grace: Duration) -> bool {
@@ -466,7 +452,7 @@ impl SwitchableUpstream {
         client_cfg.rotation_overlap_allowance = 0;
         client_cfg.disable_default_security = true;
         client_cfg.tcp_fragmentation = true;
-        client_cfg.record_fragmentation = true;
+        client_cfg.record_fragmentation = false;
         client_cfg.cover_traffic_enabled = false;
         client_cfg.bundle_enabled = false;
         if client_cfg.fingerprint.trim().is_empty()
@@ -512,85 +498,14 @@ impl SwitchableUpstream {
         Ok(())
     }
 
-    /// Starts the legacy OLC VKS failover ladder on `127.0.0.1:<listen_port>`.
-    pub fn start_vks_olc(
-        &self,
-        handle: &tokio::runtime::Handle,
-        specs: &str,
-        short_id_hex: &str,
-        wake_dns: &str,
-        wake_zone: &str,
-        listen_port: u16,
-    ) -> Result<String, String> {
-        let specs_trimmed = specs.trim();
-        let short_trimmed = short_id_hex.trim();
-        if specs_trimmed.is_empty() || short_trimmed.is_empty() {
-            return Err("specs and short_id_hex are required".to_string());
-        }
-        let port = if listen_port == 0 {
-            18_444
-        } else {
-            listen_port
-        };
-        let cfgs = parse_specs(specs_trimmed).map_err(|e| e.to_string())?;
-        let wire_key = derive_wire_key(short_trimmed);
-        let addr = format!("127.0.0.1:{port}");
-
-        let ladder: Vec<VksClientConfig> = cfgs
-            .into_iter()
-            .map(|mut c| {
-                c.key_hex = wire_key.clone();
-                c.low_memory_smux = true;
-                VksClientConfig {
-                    config: c,
-                    short_id_hex: short_trimmed.to_string(),
-                    listen_addr: addr.clone(),
-                    wake_dns_server: wake_dns.trim().to_string(),
-                    wake_zone: wake_zone.trim().to_string(),
-                    ..Default::default()
-                }
-            })
-            .collect();
-
-        let (stop_tx, stop_rx) = watch::channel(false);
-        {
-            let mut slot = self.vks_olc.lock();
-            if let Some(old) = slot.take() {
-                let _ = old.stop_tx.send(true);
-            }
-            *slot = Some(VksOlcState {
-                stop_tx,
-                addr: addr.clone(),
-            });
-            self.vks_carrier_ready_at_nanos
-                .store(now_unix_nanos(), Ordering::Relaxed);
-        }
-
-        let addr_log = addr.clone();
-        handle.spawn(async move {
-            append_log(&format!("info: [vks-olc] starting ladder on {addr_log}"));
-            let res = run_ladder(ladder, Duration::from_secs(2), 0, stop_rx).await;
-            match res {
-                Ok(()) => append_log("info: [vks-olc] stopped"),
-                Err(e) => append_log(&format!("error: [vks-olc] exited: {e}")),
-            }
-        });
-        Ok(addr)
-    }
-
-    /// Stops both native and OLC VKS transports and tears down cached room sessions.
+    /// Stops the native VKS transport and tears down cached room sessions.
     pub fn stop_vks(&self) {
         let old_native = self.vks_native.lock().take();
-        let old_olc = self.vks_olc.lock().take();
         self.vks_carrier_ready_at_nanos.store(0, Ordering::Relaxed);
 
         if let Some(n) = old_native {
             n.client.close();
             self.flows.close_all("vks native stopped");
-        }
-        if let Some(o) = old_olc {
-            let _ = o.stop_tx.send(true);
-            self.flows.close_all("vks olc stopped");
         }
         shutdown_native_sessions();
     }
@@ -623,10 +538,6 @@ impl SwitchableUpstream {
                 };
                 if let Some(native) = native {
                     return native.dial_tcp(addr).await;
-                }
-                let olc_addr = { self.vks_olc.lock().as_ref().map(|s| s.addr.clone()) };
-                if let Some(olc_addr) = olc_addr {
-                    return dial_via_socks5(&olc_addr, addr).await;
                 }
                 // Never silently fall back to H2 when VKS whitelist mode is active.
                 Err(io::Error::new(
@@ -686,93 +597,6 @@ impl RequestProxyClient for SwitchableUpstream {
     }
 }
 
-/// Opens a SOCKS5 CONNECT stream through a local OLC VKS listener (`vks.go:dialViaSocks5`).
-async fn dial_via_socks5(proxy_addr: &str, dest: &str) -> io::Result<Box<dyn AsyncStream>> {
-    let mut stream = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(proxy_addr))
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "vks socks5 connect timeout"))??;
-    let _ = stream.set_nodelay(true);
-
-    // Greeting: VER=5, NMETHODS=1, NOAUTH.
-    stream.write_all(&[0x05, 0x01, 0x00]).await?;
-    let mut sel = [0u8; 2];
-    stream.read_exact(&mut sel).await?;
-    if sel != [0x05, 0x00] {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("vks socks5 auth rejected: {sel:02x?}"),
-        ));
-    }
-
-    let (host, port) = split_host_port(dest)?;
-    let mut req = Vec::with_capacity(4 + host.len() + 2);
-    req.extend_from_slice(&[0x05, 0x01, 0x00]); // CONNECT
-    match host.parse::<IpAddr>() {
-        Ok(IpAddr::V4(v4)) => {
-            req.push(0x01);
-            req.extend_from_slice(&v4.octets());
-        }
-        Ok(IpAddr::V6(v6)) => {
-            req.push(0x04);
-            req.extend_from_slice(&v6.octets());
-        }
-        Err(_) => {
-            if host.len() > 255 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "vks socks5 host too long",
-                ));
-            }
-            req.push(0x03);
-            req.push(host.len() as u8);
-            req.extend_from_slice(host.as_bytes());
-        }
-    }
-    req.extend_from_slice(&port.to_be_bytes());
-    stream.write_all(&req).await?;
-
-    let mut hdr = [0u8; 4];
-    stream.read_exact(&mut hdr).await?;
-    if hdr[1] != 0x00 {
-        return Err(io::Error::new(
-            io::ErrorKind::ConnectionRefused,
-            format!("vks socks5 connect failed (rep={})", hdr[1]),
-        ));
-    }
-    let skip_len = match hdr[3] {
-        0x01 => 4 + 2,
-        0x04 => 16 + 2,
-        0x03 => {
-            let mut l = [0u8; 1];
-            stream.read_exact(&mut l).await?;
-            usize::from(l[0]) + 2
-        }
-        atyp => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("vks socks5 bad atyp {atyp}"),
-            ));
-        }
-    };
-    let mut discard = vec![0u8; skip_len];
-    stream.read_exact(&mut discard).await?;
-    Ok(Box::new(stream))
-}
-
-fn split_host_port(addr: &str) -> io::Result<(&str, u16)> {
-    let (host, port_str) = if let Some(rest) = addr.strip_prefix('[') {
-        rest.split_once("]:")
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "bad bracketed addr"))?
-    } else {
-        addr.rsplit_once(':')
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing port"))?
-    };
-    let port: u16 = port_str
-        .parse()
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid port"))?;
-    Ok((host, port))
-}
-
 fn now_unix_nanos() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -783,6 +607,7 @@ fn now_unix_nanos() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::AsyncReadExt;
 
     #[tokio::test]
     async fn tracked_stream_wakes_immediately_on_close_all() {

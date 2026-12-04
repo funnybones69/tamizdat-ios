@@ -50,7 +50,7 @@ pub trait TrafficAccounting: Send + Sync {
     fn add_outbound(&self, tag: &str, up: i64, down: i64);
 }
 
-/// Short-ID authenticator for alternative transports (WGTURN, VKS, FragPoC).
+/// Short-ID authenticator for alternative transports (VKS).
 pub trait ShortIdAuthenticator: Send + Sync {
     /// Validate a 16-hex short ID; returns `(user_id, user_name, session_id)` on success.
     fn authenticate_shortid(
