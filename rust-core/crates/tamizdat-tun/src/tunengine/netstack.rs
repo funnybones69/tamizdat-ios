@@ -6,7 +6,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -32,10 +32,25 @@ use super::options::{FlowMetadata, NetworkKind, Options, TunDevice};
 const DEFAULT_TCP_BUFFER: usize = 64 * 1024;
 const DEFAULT_UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const DNS_UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+const DNS_LANE_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const DNS_TXID_STALE_TIMEOUT: Duration = Duration::from_secs(10);
 const TCP_SOCKET_IDLE_TIMEOUT: SmolDuration = SmolDuration::from_secs(120);
 const TCP_SOCKET_KEEPALIVE: SmolDuration = SmolDuration::from_secs(30);
 const DOWNSTREAM_CHAN_CAP: usize = 32;
 const TCP_HALF_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+static LAST_DNS_RTT_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_TCP_DIAL_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Most recent DNS round-trip latency observed on multiplexed port-53 lanes (ms, 0 = none yet).
+pub fn last_dns_rtt_ms() -> u64 {
+    LAST_DNS_RTT_MS.load(Ordering::Relaxed)
+}
+
+/// Most recent TCP upstream dial duration observed by the netstack (ms, 0 = none yet).
+pub fn last_tcp_dial_ms() -> u64 {
+    LAST_TCP_DIAL_MS.load(Ordering::Relaxed)
+}
 
 /// Bidirectional in-memory TUN device for unit/integration testing of the
 /// `smoltcp` netstack without kernel privileges.
@@ -238,6 +253,7 @@ enum StackEvent {
     TcpAbort { key: FlowKey },
     UdpReply { key: FlowKey, payload: Vec<u8> },
     UdpClosed { key: FlowKey },
+    DnsLaneClosed { dst: SocketAddr, lane_id: u64 },
 }
 
 struct TcpFlowState {
@@ -254,6 +270,12 @@ struct TcpFlowState {
 
 struct UdpFlowState {
     to_upstream: mpsc::Sender<Vec<u8>>,
+    last_active: Instant,
+}
+
+struct DnsLaneState {
+    lane_id: u64,
+    to_upstream: mpsc::Sender<(SocketAddr, Vec<u8>)>,
     last_active: Instant,
 }
 
@@ -338,6 +360,9 @@ async fn run_netstack_loop(
     let mut sockets = SocketSet::new(Vec::new());
     let mut tcp_flows: HashMap<FlowKey, TcpFlowState> = HashMap::new();
     let mut udp_flows: HashMap<FlowKey, UdpFlowState> = HashMap::new();
+    let mut dns_lanes: HashMap<SocketAddr, DnsLaneState> = HashMap::new();
+    let mut next_dns_lane_id: u64 = 1;
+    let mut tx_batch: Vec<Vec<u8>> = Vec::with_capacity(64);
 
     let (ev_tx, mut ev_rx) = mpsc::channel::<StackEvent>(1024);
     let (in_tx, mut in_rx) = mpsc::channel::<Vec<u8>>(512);
@@ -392,6 +417,8 @@ async fn run_netstack_loop(
                     &mut sockets,
                     &mut tcp_flows,
                     &mut udp_flows,
+                    &mut dns_lanes,
+                    &mut next_dns_lane_id,
                     &cfg,
                 );
                 let mut batch = 1usize;
@@ -404,6 +431,8 @@ async fn run_netstack_loop(
                                 &mut sockets,
                                 &mut tcp_flows,
                                 &mut udp_flows,
+                                &mut dns_lanes,
+                                &mut next_dns_lane_id,
                                 &cfg,
                             );
                             batch += 1;
@@ -414,7 +443,15 @@ async fn run_netstack_loop(
             }
             maybe_ev = ev_rx.recv() => {
                 if let Some(ev) = maybe_ev {
-                    handle_stack_event(ev, &device, &mut sockets, &mut tcp_flows, &mut udp_flows).await;
+                    handle_stack_event(
+                        ev,
+                        &device,
+                        &mut sockets,
+                        &mut tcp_flows,
+                        &mut udp_flows,
+                        &mut dns_lanes,
+                    )
+                    .await;
                 }
             }
             _ = tcp_wake.notified() => {}
@@ -436,12 +473,30 @@ async fn run_netstack_loop(
                         .tunnels_udp_closed
                         .fetch_add(evicted as i64, Ordering::Relaxed);
                 }
+                let dns_before = dns_lanes.len();
+                dns_lanes.retain(|_, lane| {
+                    now.saturating_duration_since(lane.last_active) < DNS_LANE_IDLE_TIMEOUT
+                });
+                let dns_evicted = dns_before.saturating_sub(dns_lanes.len());
+                if dns_evicted > 0 {
+                    global_telemetry()
+                        .tunnels_udp_closed
+                        .fetch_add(dns_evicted as i64, Ordering::Relaxed);
+                }
             }
         }
 
         // Drain any already-queued events before polling smoltcp so bursts batch cleanly.
         while let Ok(ev) = ev_rx.try_recv() {
-            handle_stack_event(ev, &device, &mut sockets, &mut tcp_flows, &mut udp_flows).await;
+            handle_stack_event(
+                ev,
+                &device,
+                &mut sockets,
+                &mut tcp_flows,
+                &mut udp_flows,
+                &mut dns_lanes,
+            )
+            .await;
         }
 
         let now = smol_now(epoch);
@@ -564,10 +619,10 @@ async fn run_netstack_loop(
 
         // Second poll flushes newly queued TCP payloads, ACKs, FINs, and RSTs into phy.tx_queue.
         iface.poll(smol_now(epoch), &mut phy, &mut sockets);
-        while let Some(out_pkt) = phy.tx_queue.pop_front() {
-            if device.write_packet(&out_pkt).await.is_err() {
-                break;
-            }
+        if !phy.tx_queue.is_empty() {
+            tx_batch.clear();
+            tx_batch.extend(phy.tx_queue.drain(..));
+            let _ = device.write_packets(&tx_batch).await;
         }
     }
 
@@ -591,12 +646,15 @@ struct InboundFlowConfig<'a> {
     debug_log: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_inbound_packet(
     pkt: Vec<u8>,
     phy: &mut QueuePhy,
     sockets: &mut SocketSet<'static>,
     tcp_flows: &mut HashMap<FlowKey, TcpFlowState>,
     udp_flows: &mut HashMap<FlowKey, UdpFlowState>,
+    dns_lanes: &mut HashMap<SocketAddr, DnsLaneState>,
+    next_dns_lane_id: &mut u64,
     cfg: &InboundFlowConfig<'_>,
 ) -> bool {
     let dialer = cfg.dialer;
@@ -681,11 +739,18 @@ fn handle_inbound_packet(
                 let ev_tx = ev_tx.clone();
                 let tcp_wake = Arc::clone(tcp_wake);
                 tokio::spawn(async move {
+                    let dial_started = Instant::now();
                     let stream = tokio::select! {
                         biased;
                         _ = wait_shutdown(&mut abort_rx) => return,
                         res = dialer.dial_tcp(&meta, None) => match res {
-                            Ok(s) => s,
+                            Ok(s) => {
+                                LAST_TCP_DIAL_MS.store(
+                                    dial_started.elapsed().as_millis().max(1) as u64,
+                                    Ordering::Relaxed,
+                                );
+                                s
+                            }
                             Err(err) => {
                                 if debug_log {
                                     debug!(
@@ -775,9 +840,158 @@ fn handle_inbound_packet(
                 return false;
             }
             let payload = udp_pkt.payload().to_vec();
+            let src_addr = SocketAddr::new(src_ip, src_port);
+            let dst_addr = SocketAddr::new(dst_ip, dst_port);
+            // Multiplex port-53 DNS queries over one warm, long-lived UDP tunnel
+            // per resolver (matching Go socksstub's `pcs[dst]` map) so consecutive
+            // queries pay 0 extra H2 CONNECT round-trips.
+            if dst_port == 53 && payload.len() >= 12 {
+                if let Some(lane) = dns_lanes.get_mut(&dst_addr) {
+                    if lane.to_upstream.try_send((src_addr, payload.clone())).is_ok() {
+                        lane.last_active = Instant::now();
+                        return false;
+                    }
+                    dns_lanes.remove(&dst_addr);
+                }
+                let lane_id = *next_dns_lane_id;
+                *next_dns_lane_id = next_dns_lane_id.wrapping_add(1).max(1);
+                let (to_up_tx, mut to_up_rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(64);
+                let _ = to_up_tx.try_send((src_addr, payload));
+                dns_lanes.insert(
+                    dst_addr,
+                    DnsLaneState {
+                        lane_id,
+                        to_upstream: to_up_tx,
+                        last_active: Instant::now(),
+                    },
+                );
+                global_telemetry()
+                    .tunnels_udp_opened
+                    .fetch_add(1, Ordering::Relaxed);
+
+                let meta = FlowMetadata {
+                    network: NetworkKind::Udp,
+                    src_ip,
+                    src_port,
+                    dst_ip,
+                    dst_port,
+                };
+                let dialer = Arc::clone(dialer);
+                let ev_tx = ev_tx.clone();
+                tokio::spawn(async move {
+                    let pc = match dialer.dial_udp(&meta).await {
+                        Ok(pc) => pc,
+                        Err(err) => {
+                            if debug_log {
+                                debug!(
+                                    "netstack DNS lane dial {} failed: {}",
+                                    meta.destination_string(),
+                                    err
+                                );
+                            }
+                            let _ = ev_tx
+                                .send(StackEvent::DnsLaneClosed {
+                                    dst: dst_addr,
+                                    lane_id,
+                                })
+                                .await;
+                            return;
+                        }
+                    };
+                    let mut recv_buf = vec![0u8; 4096];
+                    let mut pending: HashMap<u16, (SocketAddr, u16, Instant)> = HashMap::new();
+                    let mut next_txid: u16 = 1;
+                    loop {
+                        tokio::select! {
+                            maybe_item = to_up_rx.recv() => {
+                                let Some((client_src, mut dgram)) = maybe_item else { break; };
+                                if dgram.len() < 2 {
+                                    continue;
+                                }
+                                let now = Instant::now();
+                                if pending.len() > 128 {
+                                    pending.retain(|_, (_, _, at)| {
+                                        now.saturating_duration_since(*at) < DNS_TXID_STALE_TIMEOUT
+                                    });
+                                }
+                                let orig_txid = u16::from_be_bytes([dgram[0], dgram[1]]);
+                                let wire_txid = if !pending.contains_key(&orig_txid) {
+                                    orig_txid
+                                } else {
+                                    let mut candidate = next_txid;
+                                    for _ in 0..65_535u32 {
+                                        if !pending.contains_key(&candidate) {
+                                            break;
+                                        }
+                                        candidate = candidate.wrapping_add(1);
+                                    }
+                                    next_txid = candidate.wrapping_add(1);
+                                    let bytes = candidate.to_be_bytes();
+                                    dgram[0] = bytes[0];
+                                    dgram[1] = bytes[1];
+                                    candidate
+                                };
+                                pending.insert(wire_txid, (client_src, orig_txid, now));
+                                global_telemetry()
+                                    .bytes_client_to_target
+                                    .fetch_add(dgram.len() as i64, Ordering::Relaxed);
+                                if pc.send_to(&dgram, dst_addr).await.is_err() {
+                                    break;
+                                }
+                            }
+                            res = tokio::time::timeout(DNS_LANE_IDLE_TIMEOUT, pc.recv_from(&mut recv_buf)) => {
+                                match res {
+                                    Ok(Ok((n, _peer))) => {
+                                        if n < 2 {
+                                            continue;
+                                        }
+                                        global_telemetry()
+                                            .bytes_target_to_client
+                                            .fetch_add(n as i64, Ordering::Relaxed);
+                                        let wire_txid = u16::from_be_bytes([recv_buf[0], recv_buf[1]]);
+                                        if let Some((client_src, orig_txid, sent_at)) = pending.remove(&wire_txid) {
+                                            LAST_DNS_RTT_MS.store(
+                                                sent_at.elapsed().as_millis().max(1) as u64,
+                                                Ordering::Relaxed,
+                                            );
+                                            let mut resp = recv_buf[..n].to_vec();
+                                            let orig_bytes = orig_txid.to_be_bytes();
+                                            resp[0] = orig_bytes[0];
+                                            resp[1] = orig_bytes[1];
+                                            let reply_key = FlowKey {
+                                                src: client_src,
+                                                dst: dst_addr,
+                                            };
+                                            if ev_tx
+                                                .send(StackEvent::UdpReply {
+                                                    key: reply_key,
+                                                    payload: resp,
+                                                })
+                                                .await
+                                                .is_err()
+                                            {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    _ => break,
+                                }
+                            }
+                        }
+                    }
+                    let _ = pc.close().await;
+                    let _ = ev_tx
+                        .send(StackEvent::DnsLaneClosed {
+                            dst: dst_addr,
+                            lane_id,
+                        })
+                        .await;
+                });
+                return false;
+            }
             let key = FlowKey {
-                src: SocketAddr::new(src_ip, src_port),
-                dst: SocketAddr::new(dst_ip, dst_port),
+                src: src_addr,
+                dst: dst_addr,
             };
             if let Some(flow) = udp_flows.get_mut(&key) {
                 flow.last_active = Instant::now();
@@ -865,6 +1079,7 @@ async fn handle_stack_event(
     sockets: &mut SocketSet<'static>,
     tcp_flows: &mut HashMap<FlowKey, TcpFlowState>,
     udp_flows: &mut HashMap<FlowKey, UdpFlowState>,
+    dns_lanes: &mut HashMap<SocketAddr, DnsLaneState>,
 ) {
     match ev {
         StackEvent::TcpAbort { key } => {
@@ -887,6 +1102,9 @@ async fn handle_stack_event(
                 if let Some(flow) = udp_flows.get_mut(&key) {
                     flow.last_active = Instant::now();
                 }
+                if let Some(lane) = dns_lanes.get_mut(&key.dst) {
+                    lane.last_active = Instant::now();
+                }
                 if let Some(pkt) = build_ipv4_udp_packet(
                     remote_ip,
                     key.dst.port(),
@@ -900,6 +1118,18 @@ async fn handle_stack_event(
         }
         StackEvent::UdpClosed { key } => {
             if udp_flows.remove(&key).is_some() {
+                global_telemetry()
+                    .tunnels_udp_closed
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        StackEvent::DnsLaneClosed { dst, lane_id } => {
+            let should_remove = dns_lanes
+                .get(&dst)
+                .map(|lane| lane.lane_id == lane_id)
+                .unwrap_or(false);
+            if should_remove {
+                dns_lanes.remove(&dst);
                 global_telemetry()
                     .tunnels_udp_closed
                     .fetch_add(1, Ordering::Relaxed);
@@ -1078,5 +1308,124 @@ mod icmp_tests {
         );
         assert_eq!(&ip.payload()[4..8], &[0, 0, 0, 0]);
         assert_eq!(icmp.data(), &udp[..28]);
+    }
+
+    #[tokio::test]
+    async fn dns_lane_multiplexes_multiple_src_ports_and_handles_txid_collision() {
+        use std::sync::atomic::AtomicUsize;
+        use tamizdat_core::traits::{AsyncDialer, AsyncPacketConn, AsyncStream};
+
+        struct EchoPacketConn {
+            tx: mpsc::Sender<Vec<u8>>,
+            rx: tokio::sync::Mutex<mpsc::Receiver<Vec<u8>>>,
+            target: SocketAddr,
+        }
+
+        #[async_trait]
+        impl AsyncPacketConn for EchoPacketConn {
+            async fn send_to(&self, buf: &[u8], _addr: SocketAddr) -> io::Result<usize> {
+                let mut reply = buf.to_vec();
+                reply.push(0xAB);
+                let _ = self.tx.send(reply).await;
+                Ok(buf.len())
+            }
+
+            async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+                let mut rx = self.rx.lock().await;
+                let Some(pkt) = rx.recv().await else {
+                    return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "closed"));
+                };
+                let n = pkt.len().min(buf.len());
+                buf[..n].copy_from_slice(&pkt[..n]);
+                Ok((n, self.target))
+            }
+
+            fn local_addr(&self) -> io::Result<SocketAddr> {
+                Ok(SocketAddr::from(([127, 0, 0, 1], 0)))
+            }
+
+            async fn close(&self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        struct CountingDnsDialer {
+            udp_dials: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl AsyncDialer for CountingDnsDialer {
+            async fn dial_tcp(&self, _addr: &str) -> io::Result<Box<dyn AsyncStream>> {
+                Err(io::Error::new(io::ErrorKind::Unsupported, "no tcp"))
+            }
+
+            async fn dial_udp(&self, addr: &str) -> io::Result<Box<dyn AsyncPacketConn>> {
+                self.udp_dials.fetch_add(1, Ordering::SeqCst);
+                let (tx, rx) = mpsc::channel(32);
+                Ok(Box::new(EchoPacketConn {
+                    tx,
+                    rx: tokio::sync::Mutex::new(rx),
+                    target: addr.parse().unwrap(),
+                }))
+            }
+        }
+
+        let (tun, mut peer) = VirtualTun::pair("utun-dns-test", 1280);
+        let counting = Arc::new(CountingDnsDialer {
+            udp_dials: AtomicUsize::new(0),
+        });
+        let opts = Options {
+            mtu: 1280,
+            ..Options::default()
+        };
+        let dialer = NativeDialer::from_async_dialer(
+            Arc::clone(&counting) as Arc<dyn AsyncDialer>,
+            &opts,
+        );
+        let handle = NetstackHandle::spawn(tun, dialer, &opts);
+
+        let client_ip = Ipv4Addr::new(198, 18, 0, 1);
+        let dns_ip = Ipv4Addr::new(1, 0, 0, 1);
+        // Send 3 DNS queries from 3 distinct client ports, two sharing the same txid 0x1234.
+        let queries = [
+            (51_001u16, 0x1234u16, b"query-one-xx"),
+            (51_002u16, 0x1234u16, b"query-two-yy"),
+            (51_003u16, 0x5678u16, b"query-thr-zz"),
+        ];
+        for (port, txid, body) in queries {
+            let mut payload = txid.to_be_bytes().to_vec();
+            payload.extend_from_slice(body);
+            let pkt = build_ipv4_udp_packet(client_ip, port, dns_ip, 53, &payload).unwrap();
+            peer.tx.send(pkt).await.unwrap();
+        }
+
+        let mut received: HashMap<u16, Vec<u8>> = HashMap::new();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while received.len() < 3 && Instant::now() < deadline {
+            if let Ok(Some(raw)) =
+                tokio::time::timeout(Duration::from_millis(200), peer.rx.recv()).await
+            {
+                let ip = Ipv4Packet::new_checked(&raw).unwrap();
+                if ip.next_header() == IpProtocol::Udp {
+                    let udp = UdpPacket::new_checked(ip.payload()).unwrap();
+                    received.insert(udp.dst_port(), udp.payload().to_vec());
+                }
+            }
+        }
+
+        assert_eq!(received.len(), 3, "expected all 3 DNS replies");
+        assert_eq!(
+            counting.udp_dials.load(Ordering::SeqCst),
+            1,
+            "all 3 DNS queries must share one warm UDP tunnel"
+        );
+        for (port, txid, body) in queries {
+            let resp = received.get(&port).expect("reply for port");
+            assert_eq!(&resp[..2], &txid.to_be_bytes());
+            assert_eq!(&resp[2..2 + body.len()], body);
+            assert_eq!(*resp.last().unwrap(), 0xAB);
+        }
+
+        handle.stop().await.unwrap();
     }
 }

@@ -31,7 +31,8 @@ pub use dialer_native::{
     is_retryable_dial_error, NativeDialer,
 };
 pub use netstack::{
-    build_ipv4_udp_packet, ClientTestStack, NetstackHandle, VirtualTun, VirtualTunPeer,
+    build_ipv4_udp_packet, last_dns_rtt_ms, last_tcp_dial_ms, ClientTestStack, NetstackHandle,
+    VirtualTun, VirtualTunPeer,
 };
 pub use options::{
     AsyncDialerAdapter, FlowMetadata, FlowRequest, NetworkKind, Options, PostTunUpFn,

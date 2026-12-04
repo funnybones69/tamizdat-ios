@@ -17,8 +17,8 @@ use serde::Serialize;
 use tamizdat_client::NotificationHook;
 use tamizdat_core::bundle::NotificationEntry;
 use tamizdat_tun::tunengine::{
-    CallbackTunDevice, Engine, Options as TunOptions, Session as TunSession, TunDevice,
-    TunPacketCounters,
+    last_dns_rtt_ms, last_tcp_dial_ms, CallbackTunDevice, Engine, Options as TunOptions,
+    Session as TunSession, TunDevice, TunPacketCounters,
 };
 use tamizdat_vks::beacon_dns::login_required_providers;
 use tamizdat_vks::credupload::upload_provider_credentials;
@@ -154,6 +154,10 @@ struct StatsSnapshotJson {
     ping_url: String,
     #[serde(rename = "rssBytes")]
     rss_bytes: u64,
+    #[serde(rename = "lastDnsMs")]
+    last_dns_ms: u64,
+    #[serde(rename = "lastTcpDialMs")]
+    last_tcp_dial_ms: u64,
 }
 
 /// Process-wide iOS core runtime singleton.
@@ -175,12 +179,12 @@ pub fn global_runtime() -> &'static IosCoreRuntime {
 impl IosCoreRuntime {
     fn new() -> Self {
         let tokio_rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(3)
             .thread_stack_size(512 * 1024)
             .thread_name("tamizdat-ios")
             .enable_all()
             .build()
-            .expect("build iOS 2-thread tokio runtime");
+            .expect("build iOS 3-thread tokio runtime");
         Self {
             tokio_rt,
             upstream: SwitchableUpstream::new(None),
@@ -631,6 +635,8 @@ impl IosCoreRuntime {
             ping_failed: ping_snap.failed,
             ping_url: ping_snap.url,
             rss_bytes: current_process_rss_bytes(),
+            last_dns_ms: last_dns_rtt_ms(),
+            last_tcp_dial_ms: last_tcp_dial_ms(),
         };
         serde_json::to_string(&snapshot).unwrap_or_else(|_| "{}".to_string())
     }

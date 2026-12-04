@@ -617,6 +617,55 @@ mod darwin_impl {
             }
         }
 
+        async fn write_packets(&self, pkts: &[Vec<u8>]) -> io::Result<usize> {
+            if pkts.is_empty() {
+                return Ok(0);
+            }
+            let mut close_rx = self.close_tx.subscribe();
+            let mut idx = 0usize;
+            let mut total = 0usize;
+            let mut enobufs_retries = 0u8;
+            while idx < pkts.len() {
+                if self.closed.load(Ordering::Acquire) {
+                    return Err(io::Error::new(io::ErrorKind::BrokenPipe, "utun closed"));
+                }
+                let mut guard = tokio::select! {
+                    biased;
+                    _ = wait_tun_close(&mut close_rx) => {
+                        return Err(io::Error::new(io::ErrorKind::BrokenPipe, "utun closed"));
+                    }
+                    res = self.fd.writable() => res?,
+                };
+                while idx < pkts.len() {
+                    let pkt = &pkts[idx];
+                    match guard.try_io(|inner| write_utun_frame(inner.get_ref().as_raw_fd(), pkt)) {
+                        Ok(Ok(n)) => {
+                            if n > 0 {
+                                self.counters.record_rx(n);
+                                total += n;
+                            }
+                            idx += 1;
+                            enobufs_retries = 0;
+                        }
+                        Ok(Err(e)) if e.raw_os_error() == Some(libc::ENOBUFS) => {
+                            if enobufs_retries >= 8 {
+                                idx += 1;
+                                enobufs_retries = 0;
+                                continue;
+                            }
+                            enobufs_retries += 1;
+                            drop(guard);
+                            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                            break;
+                        }
+                        Ok(Err(e)) => return Err(e),
+                        Err(_would_block) => break,
+                    }
+                }
+            }
+            Ok(total)
+        }
+
         fn close(&self) {
             self.closed.store(true, Ordering::SeqCst);
             let _ = self.close_tx.send(true);

@@ -366,7 +366,10 @@ impl SwitchableUpstream {
         cfg.idle_timeout = Duration::from_secs(30);
         cfg.disable_default_security = true;
         cfg.tcp_fragmentation = true;
-        cfg.record_fragmentation = true;
+        // Outer TLS already uses Geneva TCP ClientHello fragmentation + browser JA3/JA4.
+        // Splitting inner H2 writes into 2-4 DATA frames breaks server single-read SNI
+        // sniffing and adds per-GET frame overhead on image-heavy mobile feeds.
+        cfg.record_fragmentation = false;
         cfg.cover_traffic_enabled = false;
         cfg.pool_variant = parsed.pool_variant.clone();
         cfg.strict_single_h2 = cfg.pool_variant == "v1";

@@ -130,6 +130,16 @@ pub trait TunDevice: Send + Sync {
     fn mtu(&self) -> usize;
     async fn read_packet(&self, buf: &mut [u8]) -> io::Result<usize>;
     async fn write_packet(&self, pkt: &[u8]) -> io::Result<usize>;
+    /// Write a batch of outbound L3 packets. Implementations backed by a
+    /// non-blocking OS descriptor (e.g. Darwin `utun`) override this to drain
+    /// the whole batch under a single readiness wait.
+    async fn write_packets(&self, pkts: &[Vec<u8>]) -> io::Result<usize> {
+        let mut written = 0usize;
+        for pkt in pkts {
+            written += self.write_packet(pkt).await?;
+        }
+        Ok(written)
+    }
     fn close(&self);
 }
 

@@ -1104,6 +1104,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             let rssKB = Self.int64Value(stats, "rssBytes") / 1024
             let tcpFlows = Self.intValue(stats, "activeTcpFlows")
             let udpFlows = Self.intValue(stats, "activeUdpFlows")
+            let dnsMs = Self.int64Value(stats, "lastDnsMs")
+            let dialMs = Self.int64Value(stats, "lastTcpDialMs")
             let txPkts = Self.int64Value(stats, "txPackets")
             let rxPkts = Self.int64Value(stats, "rxPackets")
             let inboundPPS = txPkts - self.lastTxPkts
@@ -1115,11 +1117,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             if nuclearFired || (self.hbTick % 5) == 0 {
                 let tunKind = self.usingCallbackFlow ? "cb" : "utun"
                 self.appendExtLog(String(
-                    format: "info: hb tun=%@ avail=%lldKB rust.rss=%lldKB flows=tcp:%d/udp:%d pkts.delta in=%lld out=%lld",
+                    format: "info: hb tun=%@ avail=%lldKB rust.rss=%lldKB flows=tcp:%d/udp:%d dns=%lldms dial=%lldms pkts.delta in=%lld out=%lld",
                     tunKind,
                     Int64(availKB),
                     rssKB,
                     tcpFlows, udpFlows,
+                    dnsMs, dialMs,
                     inboundPPS, outboundPPS
                 ))
             }
