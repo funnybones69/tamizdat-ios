@@ -10,9 +10,9 @@ options:
 
 settings:
   base:
-    MARKETING_VERSION: "0.3.0"
+    MARKETING_VERSION: "0.4.0"
     CURRENT_PROJECT_VERSION: "1"
-    IPA_ARTIFACT_NAME: "Tamizdat-local.ipa"
+    IPA_ARTIFACT_NAME: "Tamizdat-Rust-local.ipa"
     DEVELOPMENT_TEAM: DRMTP6V372
     SWIFT_VERSION: "5.9"
     IPHONEOS_DEPLOYMENT_TARGET: "17.0"
@@ -32,12 +32,12 @@ targets:
       - target: samizdat-tunnel
         embed: true
         codeSign: true
-      - framework: Frameworks/SamizdatClient.xcframework
-        embed: true
-      # gomobile frameworks reference the cgo DNS-resolver trampolines
-      # (_res_9_ninit/_res_9_nsearch/_res_9_nclose). The Go framework is
-      # static, so the host target must link libresolv (golang/go#58416).
-      - sdk: libresolv.tbd
+      # Static XCFramework built from rust-core/crates/tamizdat-ios-ffi.
+      # MUST use embed: false — Xcode rejects embedding static frameworks.
+      - framework: Frameworks/TamizdatCore.xcframework
+        embed: false
+      - sdk: Security.framework
+      - sdk: SystemConfiguration.framework
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.anarki.samizdat-test
@@ -56,14 +56,10 @@ targets:
           - $(PROJECT_DIR)/Frameworks
 
   # ── PacketTunnel network-extension target ───────────────────────────────
-  # Path 3 final: extension carries hev (lwIP tun2socks, ~5-10 MB RSS)
-  # AND SamizdatClient.xcframework (Go runtime + samizdat H2 client +
-  # socksstub SOCKS5 bridge). hev forwards every flow to a
-  # 127.0.0.1:18443 SOCKS5 listener that the SocksStub Go code runs in
-  # this same process — eliminating the cross-process / app-suspend
-  # problem that an earlier "Go in main app" architecture had on iOS.
-  # Without gVisor (replaced by hev's lwIP), expected extension RSS is
-  # ~25-30 MB sustained, well under the iOS 50 MB cap.
+  # Single-runtime Rust core (TamizdatCore.xcframework): smoltcp L3->L4
+  # netstack + low-memory H2/VKS upstream client + browser TLS mimicry on
+  # a bounded 2-thread tokio runtime. No Go runtime, no GC sawtooth, no
+  # separate hev-socks5-tunnel loopback hop.
   samizdat-tunnel:
     type: app-extension
     platform: iOS
@@ -73,61 +69,21 @@ targets:
           - "*.entitlements"
           - "Info.plist"
           - "Bridging-Header.h"
-      # IPA-P: share EndpointMode + SamizdatURLCodec with the extension
-      # so the extension can read the user's primary/backup choice from
-      # App Group UserDefaults at startTunnel time and split the stored
-      # combined URL into per-endpoint blobs.
       - path: samizdat-ios/EndpointMode.swift
-      # IPA-Q: WhitelistStatusStore is the same App Group UserDefaults
-      # bridge — extension writes the detector verdict, main app polls
-      # for the status badge.
       - path: samizdat-ios/WhitelistStatus.swift
-      # IPA-S: NotificationPreferences shared so the extension can
-      # check the user-set enabled flag before posting a local
-      # notification on whitelist on/off transitions.
       - path: samizdat-ios/NotificationPreferences.swift
-      # IPA-D22: PoolVariantPreferences deleted — V1 is hardcoded in Go
-      # (mobile/socksstub) and never exposed in the iOS UI. The
-      # extension still calls `SocksstubSetPoolVariant("v1")` directly
-      # to keep the Go bridge wired with the same value, but no Swift
-      # storage is involved any more.
-      # IPA-D20 (Phase C iOS-notify, 2026-05-11): NotificationPayload
-      # shape + App Group / Darwin constants shared between app and
-      # extension. Extension encodes after a server callback, app
-      # decodes and binds to a SwiftUI alert.
       - path: samizdat-ios/NotificationPayload.swift
-      # IPA-D21: PingURLPreferences shared so the extension can read
-      # the user-set ping probe URL from App Group UserDefaults at
-      # startTunnel and on the live "refreshPingURL" provider
-      # message. Default points at gstatic.com/generate_204.
       - path: samizdat-ios/PingURLPreferences.swift
-      # Comparative TCP+TLS target lists used by both app and extension.
-      # App Group UserDefaults is the source of truth; live updates land
-      # through the "refreshWhitelistProbes" provider message.
       - path: samizdat-ios/WhitelistProbePreferences.swift
-      # ICMP echo decision wrapper shared by the main app and extension.
-      # Swift owns ping execution, path selection, status, and hysteresis.
       - path: samizdat-ios/WhitelistProbeEngine.swift
-      # Unprivileged ICMP echo socket used by WhitelistProbeEngine.
       - path: samizdat-ios/ICMPPinger.swift
-      # IPA-D65b cleanup (VK TURN removal): TURNCredsStore no longer
-      # exists — the VKS carrier needs no credential cache in the
-      # extension.
-      # VKS room-transport settings — read by the extension at startTunnel
-      # to raise the ladder in-process (next to the socksstub SOCKS5
-      # bridge). Carries the provider order + per-provider flags + the
-      # link/override resolution shared with the app.
       - path: samizdat-ios/VKSPreferences.swift
     dependencies:
-      - framework: Frameworks/HevSocks5Tunnel.xcframework
-        embed: true
-        codeSign: true
-      - framework: Frameworks/SamizdatClient.xcframework
-        embed: true
-        codeSign: true
-      # See the main-target note above: libresolv is required by the Go
-      # cgo DNS-resolver trampolines inside the static gomobile framework.
-      - sdk: libresolv.tbd
+      # Static XCFramework — MUST use embed: false.
+      - framework: Frameworks/TamizdatCore.xcframework
+        embed: false
+      - sdk: Security.framework
+      - sdk: SystemConfiguration.framework
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.anarki.samizdat-test.tunnel
@@ -141,4 +97,9 @@ targets:
         GENERATE_INFOPLIST_FILE: NO
         SKIP_INSTALL: YES
         ALWAYS_EMBED_SWIFT_STANDARD_LIBRARIES: NO
+        # Needed only for Darwin kernel-control structs (ctl_info/sockaddr_ctl)
+        # used by PacketTunnelProvider.findTunnelFileDescriptor() AF_SYSTEM fallback.
         SWIFT_OBJC_BRIDGING_HEADER: samizdat-tunnel/Bridging-Header.h
+        FRAMEWORK_SEARCH_PATHS:
+          - $(inherited)
+          - $(PROJECT_DIR)/Frameworks

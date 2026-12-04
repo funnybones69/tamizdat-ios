@@ -1,5 +1,4 @@
 import SwiftUI
-import SamizdatClient // SocksstubWriteHeapProfile (heap dump button via TelegramReporter)
 
 /// IPA-D22: redesigned Logs screen — filter pills (All / Info / Warn /
 /// Error / Crit with count badges), monospaced stream card, sticky
@@ -378,9 +377,12 @@ struct LogView: View {
             critFlash = .failed("Не удалось прочитать файлы.")
             return
         }
-        let heapFiles = entries
-            .filter { $0.lastPathComponent.hasPrefix("heap-") &&
-                      $0.lastPathComponent.hasSuffix(".pb.gz") }
+        let dumpFiles = entries
+            .filter {
+                let name = $0.lastPathComponent
+                return (name.hasPrefix("diag-") && name.hasSuffix(".json")) ||
+                       (name.hasPrefix("heap-") && name.hasSuffix(".pb.gz"))
+            }
             .compactMap { url -> (URL, Date)? in
                 let date = (try? url.resourceValues(forKeys: [.contentModificationDateKey])
                     .contentModificationDate) ?? .distantPast
@@ -388,11 +390,12 @@ struct LogView: View {
             }
             .sorted { $0.1 > $1.1 }
 
-        guard let latest = heapFiles.first?.0 else {
+        guard let latest = dumpFiles.first?.0 else {
             critFlash = .failed("Дамп не найден.")
             return
         }
         let latestName = latest.lastPathComponent
+        let latestMime = latestName.hasSuffix(".json") ? "application/json" : "application/gzip"
         // defaultCaption touches UIDevice — compute on main before hopping.
         let caption = TelegramReporter.defaultCaption(extra: "auto-dump (\(latestName))")
         critFlash = .sending
@@ -408,7 +411,7 @@ struct LogView: View {
             TelegramReporter.sendFile(
                 data: data,
                 filename: latestName,
-                mimeType: "application/gzip",
+                mimeType: latestMime,
                 caption: caption
             ) { result in
                 DispatchQueue.main.async {

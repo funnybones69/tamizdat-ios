@@ -1,6 +1,5 @@
 import SwiftUI
 import Foundation
-import SamizdatClient
 import UserNotifications
 
 /// Настройки — единый минимальный экран. Все пользовательские строки —

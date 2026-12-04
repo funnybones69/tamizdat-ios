@@ -1,7 +1,7 @@
 import Foundation
 import Darwin
 import NetworkExtension
-import SamizdatClient
+import TamizdatCore
 
 final class VPNProfileStore {
     static let shared = VPNProfileStore()
@@ -41,24 +41,21 @@ final class VPNProfileStore {
         }
     }
 
+    private static func addCoreLog(_ message: String) {
+        message.withCString { tamizdat_ios_add_log($0) }
+    }
+
     func startTunnel(configBlob: String) async throws {
-        SamizdatAddLog("info: preparing VPN profile")
-        // Path 3 final architecture: SocksStub + samizdat live INSIDE the
-        // extension process (alongside hev), not in this main-app process.
-        // Reason: iOS suspends backgrounded apps after ~30 s, which kills
-        // any cross-process loopback listener and breaks Speedtest in
-        // Safari. With hev replacing gVisor (the original memory hog) and
-        // a single-conn samizdat H2 client (no gVisor pools, no per-flow
-        // goroutine fan-out), extension RSS sits at ~25-30 MB — well
-        // under the 50 MB cap. App-side does NOT call SocksstubStart or
-        // SocksstubSetSamizdatConfig. The extension does both at
-        // startTunnel.
+        Self.addCoreLog("info: preparing VPN profile")
+        // Rust in-process architecture: TamizdatCore (smoltcp + H2/VKS) lives
+        // inside the PacketTunnel extension process — single runtime, zero GC,
+        // deterministic low RSS well under the 50 MiB iOS jetsam cap.
         let serverIP = await resolvedIPv4Address(from: configBlob)
         let engineConfigBlob = configBlobWithConnectEndpoint(serverIP, in: configBlob) ?? configBlob
         if let serverIP {
-            SamizdatAddLog("info: resolved server IPv4 before VPN start: \(serverIP)")
+            Self.addCoreLog("info: resolved server IPv4 before VPN start: \(serverIP)")
         } else {
-            SamizdatAddLog("warn: server IPv4 resolve timed out before VPN start")
+            Self.addCoreLog("warn: server IPv4 resolve timed out before VPN start")
         }
 
         let manager = try await ensureProfile(
@@ -67,7 +64,7 @@ final class VPNProfileStore {
             serverIP: serverIP
         )
         if manager.connection.status != .connected && manager.connection.status != .connecting {
-            SamizdatAddLog("info: starting NETunnelProviderSession")
+            Self.addCoreLog("info: starting NETunnelProviderSession")
             try manager.connection.startVPNTunnel()
         }
     }
@@ -118,11 +115,11 @@ final class VPNProfileStore {
         do {
             let response = try await sendProviderMessage("switchEndpoint")
             if response.isEmpty {
-                SamizdatAddLog("warn: switchEndpoint provider did not acknowledge mode=\(mode.rawValue)")
+                Self.addCoreLog("warn: switchEndpoint provider did not acknowledge mode=\(mode.rawValue)")
             }
             return response
         } catch {
-            SamizdatAddLog("warn: switchEndpoint provider message failed mode=\(mode.rawValue): \(error.localizedDescription)")
+            Self.addCoreLog("warn: switchEndpoint provider message failed mode=\(mode.rawValue): \(error.localizedDescription)")
             return "sendError"
         }
     }
@@ -141,10 +138,10 @@ final class VPNProfileStore {
     }
 
     /// IPA-D21: poke the extension to re-read PingURLPreferences.url
-    /// from App Group UserDefaults and push it into the Go-side ping
-    /// prober (SocksstubSetPingProbeURL). Lightweight — does not
-    /// rebuild the samizdat client; the prober picks up the new URL
-    /// on its next 10 s tick.
+    /// from App Group UserDefaults and push it into the Rust ping
+    /// prober (`tamizdat_ios_set_ping_url`). Lightweight — does not
+    /// rebuild the tunnel client; the prober picks up the new URL
+    /// on its next tick.
     func refreshPingURL() async {
         _ = try? await sendProviderMessage("refreshPingURL")
     }
@@ -358,7 +355,7 @@ final class VPNProfileStore {
             return systemResult
         }
         if let systemResult {
-            SamizdatAddLog("warn: ignoring fake/reserved DNS result: \(systemResult)")
+            Self.addCoreLog("warn: ignoring fake/reserved DNS result: \(systemResult)")
         }
         return await resolveIPv4AddressWithDoH(host: host)
     }
@@ -403,11 +400,11 @@ final class VPNProfileStore {
                 .map(\.data)
                 .first { isUsableIPv4($0) }
             if let address {
-                SamizdatAddLog("info: resolved server IPv4 via DoH: \(address)")
+                Self.addCoreLog("info: resolved server IPv4 via DoH: \(address)")
             }
             return address
         } catch {
-            SamizdatAddLog("warn: DoH resolve failed: \(error.localizedDescription)")
+            Self.addCoreLog("warn: DoH resolve failed: \(error.localizedDescription)")
             return nil
         }
     }

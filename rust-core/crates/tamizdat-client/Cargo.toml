@@ -1,0 +1,55 @@
+[package]
+name = "tamizdat-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["full"]
+full = [
+    "dep:tamizdat-routing",
+    "dep:tamizdat-transports",
+    "dep:tamizdat-vks",
+    "dep:clap",
+    "dep:tracing-subscriber",
+]
+mobile = []
+
+[[bin]]
+name = "tamizdat-client"
+path = "src/bin/tamizdat-client.rs"
+required-features = ["full"]
+
+[dependencies]
+tamizdat-core = { path = "../tamizdat-core" }
+tamizdat-auth = { path = "../tamizdat-auth" }
+tamizdat-tlshand = { path = "../tamizdat-tlshand" }
+tamizdat-h2 = { path = "../tamizdat-h2" }
+tamizdat-routing = { path = "../tamizdat-routing", optional = true }
+tamizdat-transports = { path = "../tamizdat-transports", optional = true }
+tamizdat-vks = { path = "../tamizdat-vks", optional = true }
+anyhow.workspace = true
+arc-swap.workspace = true
+async-trait.workspace = true
+base64.workspace = true
+bytes.workspace = true
+clap = { workspace = true, optional = true }
+h2.workspace = true
+hex.workspace = true
+http.workspace = true
+lru.workspace = true
+rand.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tracing.workspace = true
+tracing-subscriber = { workspace = true, optional = true }
+
+[dev-dependencies]
+rcgen.workspace = true
+tempfile.workspace = true

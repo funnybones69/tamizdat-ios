@@ -1,11 +1,11 @@
 import Foundation
 import Combine
 import NetworkExtension
-import SamizdatClient // gomobile-generated framework
+import TamizdatCore // Rust static xcframework (TamizdatCore.h)
 
-/// SamizdatBridge wraps the gomobile-generated `SamizdatClient` framework so
+/// SamizdatBridge wraps the Rust `TamizdatCore` C-ABI xcframework so
 /// the rest of the SwiftUI code talks to a friendly Swift API instead of the
-/// raw `Samizdat…()` C-bridge functions.
+/// raw `tamizdat_ios_*()` C functions.
 ///
 /// State is published; ContentView observes it and re-renders.
 ///
@@ -65,7 +65,11 @@ final class SamizdatBridge: ObservableObject {
     init() {
         let containerURL = FileManager.default
             .containerURL(forSecurityApplicationGroupIdentifier: SamizdatBridge.appGroupID)
-        self.logFileURL = containerURL?.appendingPathComponent(SamizdatBridge.logFileName)
+        let logURL = containerURL?.appendingPathComponent(SamizdatBridge.logFileName)
+        self.logFileURL = logURL
+        if let logPath = logURL?.path {
+            _ = logPath.withCString { tamizdat_ios_set_log_file($0) }
+        }
 
         statusObserver = NotificationCenter.default.addObserver(
             forName: .NEVPNStatusDidChange,
@@ -104,7 +108,9 @@ final class SamizdatBridge: ObservableObject {
     /// Validate a config blob without connecting. Returns nil on success,
     /// or a human-readable error message.
     static func validate(_ blob: String) -> String? {
-        let err = SamizdatParseConfigError(blob)
+        let err = blob.withCString { cstr -> String in
+            Self.takeCString(tamizdat_ios_parse_config_error(cstr))
+        }
         return err.isEmpty ? nil : err
     }
 
@@ -113,11 +119,8 @@ final class SamizdatBridge: ObservableObject {
         state = .connecting
         lastError = ""
         try await VPNProfileStore.shared.startTunnel(configBlob: blob)
-        // Note: previously truncated the log file here. Path 3 keeps it
-        // because the main-app SocksStub also writes there from app launch
-        // (well before connect()). Truncation would erase that history.
-        // The extension truncates the file itself on its startTunnel
-        // entry, so per-extension-session boundaries still exist.
+        // Extension truncates the App Group log file on its startTunnel
+        // entry, keeping per-extension-session boundaries clean.
         await refreshStatus()
     }
 
@@ -135,7 +138,7 @@ final class SamizdatBridge: ObservableObject {
     }
 
     var version: String {
-        SamizdatVersion()
+        Self.takeCString(tamizdat_ios_version())
     }
 
     // MARK: – Status
@@ -166,11 +169,17 @@ final class SamizdatBridge: ObservableObject {
             }
         }
 
-        let err = SamizdatLastError()
+        let err = Self.takeCString(tamizdat_ios_last_error())
         if state != newState { state = newState }
         if lastError != err { lastError = err }
         if !socksAddr.isEmpty { socksAddr = "" }
         rebuildUnifiedLogs()
+    }
+
+    private static func takeCString(_ ptr: UnsafeMutablePointer<CChar>?) -> String {
+        guard let ptr else { return "" }
+        defer { tamizdat_ios_free_string(ptr) }
+        return String(cString: ptr)
     }
 
     // MARK: – Log file watcher
@@ -246,7 +255,8 @@ final class SamizdatBridge: ObservableObject {
 
     private func truncateLogFile() {
         guard let url = logFileURL else { return }
-        try? Data().write(to: url, options: .atomic)
+        // Truncate in-place (no .atomic) so open Rust/extension fds stay on the same inode.
+        try? Data().write(to: url)
     }
 
     // MARK: – Helpers

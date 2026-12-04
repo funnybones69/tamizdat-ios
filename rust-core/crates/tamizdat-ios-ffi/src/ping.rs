@@ -1,0 +1,369 @@
+//! End-to-end real-internet HTTP HEAD ping prober for iOS UI health & auto-rewire.
+//!
+//! 1:1 port of `samizdat-ios/mobile/socksstub/ping_prober.go`:
+//! - Dynamic cadence: 3 s while the foreground app polls status (within 5 s),
+//!   30 s when backgrounded for battery efficiency.
+//! - Carrier-aware timeouts: 3 s steady / 5 s first on H2 Main mode;
+//!   20 s steady / 30 s first on VKS room mode.
+//! - 2+ consecutive misses enter `failed = true` and fire the throttled
+//!   `on_rewire_requested` callback (at most once every 15 s, H2 mode only).
+
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use parking_lot::Mutex;
+use serde::Serialize;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::watch;
+use tokio_rustls::TlsConnector;
+use url::Url;
+
+use crate::config::UpstreamMode;
+use crate::logging::append_log;
+use crate::probe::shared_tls_client_config;
+use crate::upstream::SwitchableUpstream;
+
+pub const DEFAULT_PING_PROBE_URL: &str = "http://www.gstatic.com/generate_204";
+
+const PING_INTERVAL_FG: Duration = Duration::from_secs(3);
+const PING_INTERVAL_BG: Duration = Duration::from_secs(30);
+const FOREGROUND_STALE_AFTER: Duration = Duration::from_secs(5);
+
+const PING_TIMEOUT_H2: Duration = Duration::from_secs(3);
+const PING_TIMEOUT_H2_FIRST: Duration = Duration::from_secs(5);
+const PING_TIMEOUT_VKS: Duration = Duration::from_secs(20);
+const PING_TIMEOUT_VKS_FIRST: Duration = Duration::from_secs(30);
+
+const PING_FAILED_THRESHOLD: i32 = 2;
+const REWIRE_THROTTLE: Duration = Duration::from_secs(15);
+const VKS_WARMUP_GRACE: Duration = Duration::from_secs(25);
+
+/// Lock-free JSON snapshot matching `SocksstubPingProbeSnapshot` / Swift `status` RPC.
+#[derive(Debug, Clone, Serialize)]
+pub struct PingSnapshot {
+    #[serde(rename = "lastMs")]
+    pub last_ms: i64,
+    pub ok: bool,
+    pub failed: bool,
+    #[serde(rename = "lastProbedAt")]
+    pub last_probed_at: i64,
+    pub url: String,
+}
+
+/// Callback fired when consecutive H2 ping misses cross the rewire threshold.
+pub type RewireCallback = Arc<dyn Fn() + Send + Sync>;
+
+/// Shared ping-prober state + background task controller.
+pub struct PingProber {
+    last_ms: AtomicI64,
+    ok: AtomicBool,
+    consecutive_fails: AtomicI32,
+    last_probed_at_nanos: AtomicI64,
+    last_fg_poll_nanos: AtomicI64,
+    last_rewire_req_nanos: AtomicI64,
+    url: Mutex<String>,
+    stop_tx: Mutex<Option<watch::Sender<bool>>>,
+}
+
+impl Default for PingProber {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PingProber {
+    pub fn new() -> Self {
+        Self {
+            last_ms: AtomicI64::new(-1),
+            ok: AtomicBool::new(false),
+            consecutive_fails: AtomicI32::new(0),
+            last_probed_at_nanos: AtomicI64::new(0),
+            last_fg_poll_nanos: AtomicI64::new(0),
+            last_rewire_req_nanos: AtomicI64::new(0),
+            url: Mutex::new(DEFAULT_PING_PROBE_URL.to_string()),
+            stop_tx: Mutex::new(None),
+        }
+    }
+
+    pub fn note_foreground_poll(&self) {
+        self.last_fg_poll_nanos
+            .store(now_unix_nanos(), Ordering::Relaxed);
+    }
+
+    pub fn set_url(&self, raw: &str) {
+        let trimmed = raw.trim();
+        let next = if trimmed.is_empty() {
+            DEFAULT_PING_PROBE_URL.to_string()
+        } else if validate_probe_url(trimmed) {
+            trimmed.to_string()
+        } else {
+            append_log(&format!(
+                "warn: ping probe URL {trimmed:?} invalid — using default"
+            ));
+            DEFAULT_PING_PROBE_URL.to_string()
+        };
+        *self.url.lock() = next.clone();
+        append_log(&format!("info: ping probe URL = {next}"));
+    }
+
+    pub fn current_url(&self) -> String {
+        let u = self.url.lock().clone();
+        if u.is_empty() {
+            DEFAULT_PING_PROBE_URL.to_string()
+        } else {
+            u
+        }
+    }
+
+    pub fn snapshot(&self) -> PingSnapshot {
+        PingSnapshot {
+            last_ms: self.last_ms.load(Ordering::Relaxed),
+            ok: self.ok.load(Ordering::Relaxed),
+            failed: self.consecutive_fails.load(Ordering::Relaxed) >= PING_FAILED_THRESHOLD,
+            last_probed_at: self.last_probed_at_nanos.load(Ordering::Relaxed),
+            url: self.current_url(),
+        }
+    }
+
+    pub fn reset_for_session(&self) {
+        self.consecutive_fails.store(0, Ordering::Relaxed);
+        self.ok.store(false, Ordering::Relaxed);
+    }
+
+    pub fn stop(&self) {
+        if let Some(tx) = self.stop_tx.lock().take() {
+            let _ = tx.send(true);
+        }
+    }
+
+    /// Spawns (replacing any previous) background ping prober task on the given runtime handle.
+    pub fn start(
+        self: &Arc<Self>,
+        handle: &tokio::runtime::Handle,
+        upstream: Arc<SwitchableUpstream>,
+        on_rewire: Option<RewireCallback>,
+    ) {
+        self.stop();
+        self.reset_for_session();
+
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+        *self.stop_tx.lock() = Some(stop_tx);
+
+        let prober = Arc::clone(self);
+        handle.spawn(async move {
+            let mut is_first = true;
+            // Short startup settle so the first probe doesn't race initial tunnel bringup.
+            tokio::select! {
+                _ = wait_stop(&mut stop_rx) => return,
+                _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+            }
+
+            loop {
+                if *stop_rx.borrow() {
+                    break;
+                }
+                prober
+                    .probe_once(&upstream, is_first, on_rewire.as_ref())
+                    .await;
+                is_first = false;
+
+                let cadence = prober.current_cadence();
+                tokio::select! {
+                    _ = wait_stop(&mut stop_rx) => break,
+                    _ = tokio::time::sleep(cadence) => {}
+                }
+            }
+        });
+    }
+
+    /// Runs a single end-to-end probe through `upstream` and returns the updated snapshot.
+    pub async fn probe_once(
+        &self,
+        upstream: &SwitchableUpstream,
+        is_first: bool,
+        on_rewire: Option<&RewireCallback>,
+    ) -> PingSnapshot {
+        let mode = upstream.upstream_mode();
+        let timeout = match (mode, is_first) {
+            (UpstreamMode::Main, true) => PING_TIMEOUT_H2_FIRST,
+            (UpstreamMode::Main, false) => PING_TIMEOUT_H2,
+            (UpstreamMode::Vks, true) => PING_TIMEOUT_VKS_FIRST,
+            (UpstreamMode::Vks, false) => PING_TIMEOUT_VKS,
+        };
+        let target_url = self.current_url();
+        let started = Instant::now();
+        let res =
+            tokio::time::timeout(timeout, run_http_head_via_upstream(upstream, &target_url)).await;
+        let now_ns = now_unix_nanos();
+        self.last_probed_at_nanos.store(now_ns, Ordering::Relaxed);
+
+        match res {
+            Ok(Ok(_status)) => {
+                let elapsed_ms = started.elapsed().as_millis().max(1) as i64;
+                self.last_ms.store(elapsed_ms, Ordering::Relaxed);
+                self.ok.store(true, Ordering::Relaxed);
+                self.consecutive_fails.store(0, Ordering::Relaxed);
+            }
+            Ok(Err(_)) | Err(_) => {
+                // Suppress early misses during VKS room join warmup.
+                if mode == UpstreamMode::Vks && upstream.within_vks_warmup(VKS_WARMUP_GRACE) {
+                    return self.snapshot();
+                }
+                self.ok.store(false, Ordering::Relaxed);
+                let fails = self.consecutive_fails.fetch_add(1, Ordering::Relaxed) + 1;
+                if fails >= PING_FAILED_THRESHOLD && mode == UpstreamMode::Main {
+                    self.maybe_request_rewire(on_rewire);
+                }
+            }
+        }
+        self.snapshot()
+    }
+
+    fn current_cadence(&self) -> Duration {
+        let last = self.last_fg_poll_nanos.load(Ordering::Relaxed);
+        if last <= 0 {
+            return PING_INTERVAL_BG;
+        }
+        let elapsed_ns = now_unix_nanos().saturating_sub(last);
+        if Duration::from_nanos(elapsed_ns as u64) > FOREGROUND_STALE_AFTER {
+            PING_INTERVAL_BG
+        } else {
+            PING_INTERVAL_FG
+        }
+    }
+
+    fn maybe_request_rewire(&self, on_rewire: Option<&RewireCallback>) {
+        let Some(cb) = on_rewire else {
+            return;
+        };
+        let now_ns = now_unix_nanos();
+        let prev = self.last_rewire_req_nanos.load(Ordering::Relaxed);
+        let throttle_ns = REWIRE_THROTTLE.as_nanos() as i64;
+        if prev > 0 && now_ns.saturating_sub(prev) < throttle_ns {
+            return;
+        }
+        if self
+            .last_rewire_req_nanos
+            .compare_exchange(prev, now_ns, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            append_log("info: ping prober requesting auto-rewire (consecutive fails)");
+            cb();
+        }
+    }
+}
+
+fn validate_probe_url(raw: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw) else {
+        return false;
+    };
+    matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some()
+}
+
+/// Executes an HTTP/1.1 `HEAD` request over the active tunnel upstream.
+/// Any valid HTTP status line counts as path-OK (matching Go `ping_prober_test.go`).
+async fn run_http_head_via_upstream(
+    upstream: &SwitchableUpstream,
+    target_url: &str,
+) -> anyhow::Result<u16> {
+    let parsed = Url::parse(target_url)?;
+    let is_https = parsed.scheme() == "https";
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| anyhow::anyhow!("probe URL missing host"))?;
+    let port = parsed.port().unwrap_or(if is_https { 443 } else { 80 });
+    let dial_addr = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    let path_and_query = match parsed.query() {
+        Some(q) => format!("{}?{q}", parsed.path()),
+        None => parsed.path().to_string(),
+    };
+    let path_and_query = if path_and_query.is_empty() {
+        "/".to_string()
+    } else {
+        path_and_query
+    };
+    let host_header = match parsed.port() {
+        Some(p) => format!("{host}:{p}"),
+        None => host.to_string(),
+    };
+
+    let req = format!(
+        "HEAD {path_and_query} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: Tamizdat-iOS\r\nConnection: close\r\n\r\n"
+    );
+
+    let stream = upstream.dial_tcp_direct(&dial_addr).await?;
+    let mut head_buf = [0u8; 512];
+    let n = if is_https {
+        let server_name = rustls::pki_types::ServerName::try_from(host.to_string())
+            .map_err(|_| anyhow::anyhow!("invalid TLS host {host:?}"))?;
+        let connector = TlsConnector::from(shared_tls_client_config());
+        let mut tls = connector.connect(server_name, stream).await?;
+        tls.write_all(req.as_bytes()).await?;
+        tls.flush().await?;
+        tls.read(&mut head_buf).await?
+    } else {
+        let mut stream = stream;
+        stream.write_all(req.as_bytes()).await?;
+        stream.flush().await?;
+        stream.read(&mut head_buf).await?
+    };
+
+    if n == 0 {
+        anyhow::bail!("empty HTTP response");
+    }
+    let line = String::from_utf8_lossy(&head_buf[..n]);
+    let status_line = line.lines().next().unwrap_or("");
+    let code: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| anyhow::anyhow!("invalid HTTP status line: {status_line:?}"))?;
+    Ok(code)
+}
+
+async fn wait_stop(rx: &mut watch::Receiver<bool>) {
+    while !*rx.borrow_and_update() {
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+fn now_unix_nanos() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as i64)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ping_url_validation_and_defaults() {
+        let prober = PingProber::new();
+        let snap = prober.snapshot();
+        assert_eq!(snap.last_ms, -1);
+        assert!(!snap.ok);
+        assert!(!snap.failed);
+        assert_eq!(snap.url, DEFAULT_PING_PROBE_URL);
+
+        prober.set_url("not-a-url");
+        assert_eq!(prober.current_url(), DEFAULT_PING_PROBE_URL);
+
+        prober.set_url("https://captive.apple.com/hotspot-detect.html");
+        assert_eq!(
+            prober.current_url(),
+            "https://captive.apple.com/hotspot-detect.html"
+        );
+
+        prober.set_url("");
+        assert_eq!(prober.current_url(), DEFAULT_PING_PROBE_URL);
+    }
+}

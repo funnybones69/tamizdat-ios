@@ -4,18 +4,15 @@ import SwiftUI
 /// IPA-Z: live tunnel-shape + RTT view-model for the main-screen lamp.
 ///
 /// On iOS the main app and the PacketTunnel extension are separate
-/// processes, each with its own gomobile-bound socksstub Go runtime.
-/// State (rt.samizdatClient and friends) lives only in the extension.
-/// To surface it on the main screen we use the standard enterprise
-/// pattern that sing-box-for-apple / Outline / Tailscale follow on
-/// iOS:
+/// processes. The live Rust tunnel runtime (`TamizdatCore`) lives only
+/// in the extension. To surface it on the main screen we use the standard
+/// pattern on iOS:
 ///
 ///   NETunnelProviderSession.sendProviderMessage("status")  →  JSON
 ///
 /// The extension's handleAppMessage("status") responds synchronously
-/// with a JSON-encoded TamizdatStatusSnapshot built from in-process
-/// Socksstub*() getters. Round-trip ~10-30 ms (mach-message), well
-/// below our 500 ms polling cadence.
+/// with a JSON-encoded TamizdatStatusSnapshot built from lock-free
+/// `tamizdat_ios_get_stats_json()` telemetry. Round-trip ~10-30 ms.
 ///
 /// Lamp logic — variant-agnostic, single OR (matches Win-GUI exactly):
 ///
@@ -63,11 +60,11 @@ struct TamizdatStatusSnapshot: Codable, Equatable {
     /// (debugging aid; not rendered on the main screen).
     let pingURL: String
 
-    /// IPA-D22: cumulative hev rx_bytes since extension start.
-    /// Sourced from `hev_socks5_tunnel_stats()` in PacketTunnelProvider.
+    /// Cumulative tunnel rx_bytes since extension start.
+    /// Sourced from `tamizdat_ios_get_stats_json()` in PacketTunnelProvider.
     /// 0 when offline. The wire field is named `rxBytes`.
     let rxBytes: Int64
-    /// IPA-D22: cumulative hev tx_bytes since extension start.
+    /// Cumulative tunnel tx_bytes since extension start.
     /// 0 when offline. The wire field is named `txBytes`.
     let txBytes: Int64
     /// IPA-D22: monotonic seconds since the extension's startTunnel call
@@ -88,9 +85,7 @@ struct TamizdatStatusSnapshot: Codable, Equatable {
     /// Upstream actually carrying traffic ("h2" / "vks").
     let upstreamKind: String
     /// VKS ladder carrier state from the status RPC: 1 while the native
-    /// room transport owns the upstream. Extension-ground-truth; main-app
-    /// gomobile calls hit a separate idle Go runtime, so never read Go
-    /// state directly here.
+    /// room transport owns the upstream. Extension-ground-truth.
     let vksRunning: Int
     /// Comma-separated providers the server asked to re-login ("telemost,mts").
     let loginRequired: String
@@ -179,9 +174,9 @@ struct TamizdatStatusSnapshot: Codable, Equatable {
 final class TamizdatStatusStore: ObservableObject {
     @Published private(set) var snapshot: TamizdatStatusSnapshot = .offline
 
-    /// IPA-D22: total tunnel rx/tx bytes (from hev counters via the
+    /// Total tunnel rx/tx bytes (from TamizdatCore stats via the
     /// "status" RPC, published whenever we get a non-offline reply).
-    /// Used by the Data stat tile + ping chip data-rate readout.
+    /// Used by the Data stat tile.
     @Published private(set) var rxBytes: Int64 = 0
     @Published private(set) var txBytes: Int64 = 0
 

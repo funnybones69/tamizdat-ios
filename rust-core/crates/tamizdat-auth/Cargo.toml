@@ -1,0 +1,19 @@
+[package]
+name = "tamizdat-auth"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tamizdat-core = { path = "../tamizdat-core" }
+thiserror.workspace = true
+sha2.workspace = true
+hmac.workspace = true
+hkdf.workspace = true
+rand.workspace = true
+x25519-dalek.workspace = true
+
+[dev-dependencies]
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true

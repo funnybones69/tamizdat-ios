@@ -1,0 +1,17 @@
+[package]
+name = "tamizdat-h2"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tamizdat-core = { path = "../tamizdat-core" }
+thiserror.workspace = true
+tokio.workspace = true
+h2.workspace = true
+http.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true

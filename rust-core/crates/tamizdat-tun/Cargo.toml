@@ -1,0 +1,115 @@
+[package]
+name = "tamizdat-tun"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["full"]
+full = [
+    "dep:tamizdat-fakeip",
+    "dep:tamizdat-routing",
+    "dep:tamizdat-transports",
+    "dep:tamizdat-client",
+    "dep:tracing-subscriber",
+    "dep:hex",
+    "dep:sha2",
+    "dep:time",
+    "dep:socket2",
+    "dep:ipnet",
+    "dep:clap",
+    "dep:url",
+    "dep:hyper",
+    "dep:hyper-util",
+    "dep:http",
+    "dep:http-body-util",
+    "dep:regex",
+]
+mobile = []
+
+[[bin]]
+name = "tamizdat-svc"
+path = "src/bin/tamizdat-svc.rs"
+required-features = ["full"]
+
+[[bin]]
+name = "tamizdat-tray"
+path = "src/bin/tamizdat-tray.rs"
+required-features = ["full"]
+
+[[bin]]
+name = "tamizdat-tun-linux"
+path = "src/bin/tamizdat-tun-linux.rs"
+required-features = ["full"]
+
+[[bin]]
+name = "tamizdat-tun-windows"
+path = "src/bin/tamizdat-tun-windows.rs"
+required-features = ["full"]
+
+[[bin]]
+name = "tamizdat-windows-gui"
+path = "src/bin/tamizdat-windows-gui.rs"
+required-features = ["full"]
+
+[dependencies]
+tamizdat-core = { path = "../tamizdat-core" }
+tamizdat-fakeip = { path = "../tamizdat-fakeip", optional = true }
+tamizdat-routing = { path = "../tamizdat-routing", optional = true }
+tamizdat-transports = { path = "../tamizdat-transports", optional = true }
+tamizdat-client = { path = "../tamizdat-client", optional = true }
+
+tokio.workspace = true
+async-trait.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+hex = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+time = { workspace = true, optional = true }
+bytes.workspace = true
+socket2 = { workspace = true, optional = true }
+ipnet = { workspace = true, optional = true }
+parking_lot.workspace = true
+clap = { workspace = true, optional = true }
+url = { workspace = true, optional = true }
+rand.workspace = true
+libc.workspace = true
+hyper = { workspace = true, optional = true }
+hyper-util = { workspace = true, optional = true }
+http = { workspace = true, optional = true }
+http-body-util = { workspace = true, optional = true }
+regex = { version = "1", optional = true }
+smoltcp = { version = "0.12", default-features = false, features = [
+    "std",
+    "medium-ip",
+    "proto-ipv4",
+    "proto-ipv6",
+    "socket-tcp",
+    "socket-udp",
+    "socket-raw",
+] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.52", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Pipes",
+    "Win32_System_Services",
+    "Win32_System_Threading",
+    "Win32_System_Console",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Graphics_Gdi",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_Networking_WinSock",
+] }
+
+[dev-dependencies]
+tempfile.workspace = true

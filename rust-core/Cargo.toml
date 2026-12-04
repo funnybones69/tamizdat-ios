@@ -1,0 +1,89 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/tamizdat-core",
+    "crates/tamizdat-auth",
+    "crates/tamizdat-tlshand",
+    "crates/tamizdat-h2",
+    "crates/tamizdat-fakeip",
+    "crates/tamizdat-routing",
+    "crates/tamizdat-transports",
+    "crates/tamizdat-vks",
+    "crates/tamizdat-client",
+    "crates/tamizdat-tun",
+    "crates/tamizdat-ios-ffi",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/funnybones69/tamizdat-2"
+
+[workspace.dependencies]
+tokio = { version = "1", features = ["full"] }
+async-trait = "0.1"
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+hex = "0.4"
+base64 = "0.22"
+sha2 = "0.10"
+hmac = "0.12"
+hkdf = "0.12"
+chacha20poly1305 = "0.10"
+aes-gcm = "0.10"
+rand = "0.8"
+curve25519-dalek = "4"
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging", "tls12"] }
+rustls-pemfile = "2"
+rustls-pki-types = "1"
+rcgen = { version = "0.13", features = ["ring"] }
+x509-parser = "0.6"
+time = { version = "0.3", features = ["formatting", "parsing"] }
+h2 = "0.4"
+http = "1"
+hyper = { version = "1", features = ["full"] }
+hyper-util = { version = "0.1", features = ["full"] }
+http-body-util = "0.1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "cookies", "gzip"] }
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+futures-util = "0.3"
+bytes = "1"
+pin-project-lite = "0.2"
+socket2 = "0.5"
+ipnet = { version = "2", features = ["serde"] }
+arc-swap = "1"
+dashmap = "6"
+parking_lot = "0.12"
+lru = "0.12"
+libc = "0.2"
+rusqlite = { version = "0.32", features = ["bundled"] }
+clap = { version = "4", features = ["derive"] }
+url = "2"
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"
+
+# TAMIZDAT PATCH: vendored rustls 0.23.44 with a session_id hook for the
+# Tamizdat ClientHello authentication (see vendor/rustls/TAMIZDAT-PATCH.md).
+[patch.crates-io]
+rustls = { path = "vendor/rustls" }
+
+# Size-optimized release profile for iOS NetworkExtension (50 MiB jetsam cap).
+[profile.release-ios]
+inherits = "release"
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"
+panic = "abort"

@@ -1,0 +1,4 @@
+module TamizdatCore {
+    header "TamizdatCore.h"
+    export *
+}

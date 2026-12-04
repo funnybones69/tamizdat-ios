@@ -2,11 +2,11 @@ import Foundation
 
 /// VKS room-transport settings (tamizdat VKS upstream).
 ///
-/// The ladder runs inside the PacketTunnel extension — the same process
-/// as the socksstub SOCKS5 bridge — so `dialUpstream` can chain TCP
-/// flows through its loopback listener. The main app owns this UI and
-/// writes the values into the App Group; the extension reads them at
-/// `startTunnel`, so changes apply on the next VPN connect.
+/// The ladder runs inside the PacketTunnel extension — inside the same
+/// Rust `TamizdatCore` runtime — so the tunnel can route flows directly
+/// through VKS rooms. The main app owns this UI and writes the values into
+/// the App Group; the extension reads them at `startTunnel`, so changes
+/// apply on the next VPN connect (or live via `refreshVKSLadder`).
 ///
 /// Values resolve in this order:
 ///   1. an explicit operator override saved from Settings → Дополнительно
@@ -40,9 +40,7 @@ enum VKSPreferences {
     private static let wakeZoneKey = "tamizdat.vks.wakeZone"
     private static let orderKey = "tamizdat.vks.order"
 
-    /// Fixed local SOCKS5 listen port for the VKS ladder listener.
-    /// Not user-configurable any more; must stay clear of the
-    /// in-process socksstub port (18443).
+    /// Fixed local listen port for optional legacy OLC VKS mode.
     static let listenPort = 11080
 
     /// Default wake DNS server when neither the operator override nor

@@ -1,0 +1,20 @@
+[package]
+name = "tamizdat-tlshand"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tamizdat-core = { path = "../tamizdat-core" }
+thiserror.workspace = true
+bytes.workspace = true
+hex.workspace = true
+rand.workspace = true
+rcgen.workspace = true
+time.workspace = true
+
+[dev-dependencies]
+rustls.workspace = true
+rustls-pki-types.workspace = true
+tamizdat-auth = { path = "../tamizdat-auth" }
+x509-parser.workspace = true
