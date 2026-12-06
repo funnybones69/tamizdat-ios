@@ -230,19 +230,15 @@ final class VPNProfileStore {
                 // observer reacts to by clearing the cache. Re-pin the saved
                 // manager here so subsequent currentManager() calls don't roundtrip
                 // to nesessionmanager again.
-                cacheLock.lock()
-                cachedManager = manager
-                cacheLock.unlock()
+                cacheLock.withLock { cachedManager = manager }
                 return manager
             } catch {
                 lastError = error
                 let nsError = error as NSError
                 let isStale = nsError.domain == NEVPNErrorDomain && nsError.code == NEVPNError.configurationStale.rawValue
                 if isStale && attempt == 0 {
-                    SamizdatAddLog("warn: VPN configuration was stale on save, reloading preferences and retrying once")
-                    cacheLock.lock()
-                    cachedManager = nil
-                    cacheLock.unlock()
+                    Self.addCoreLog("warn: VPN configuration was stale on save, reloading preferences and retrying once")
+                    cacheLock.withLock { cachedManager = nil }
                     continue
                 }
                 throw error
