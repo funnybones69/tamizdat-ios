@@ -330,6 +330,16 @@ pub fn parse_txt_answer_all(msg: &[u8]) -> anyhow::Result<Vec<String>> {
 // Authoritative UDP DNS server + client emitters
 // ---------------------------------------------------------------------------
 
+/// Normalize Go-style `:port` bind addresses to `0.0.0.0:port` for Rust sockets.
+pub fn normalize_bind_addr(listen_addr: &str) -> String {
+    let trimmed = listen_addr.trim();
+    if trimmed.starts_with(':') {
+        format!("0.0.0.0{trimmed}")
+    } else {
+        trimmed.to_owned()
+    }
+}
+
 /// Runs the authoritative beacon DNS server on `listen_addr` for `zone` until `shutdown`.
 pub async fn run_beacon_dns(
     listen_addr: &str,
@@ -341,7 +351,8 @@ pub async fn run_beacon_dns(
     if zone.is_empty() {
         anyhow::bail!("beacon dns: empty zone");
     }
-    let sock = Arc::new(UdpSocket::bind(listen_addr).await?);
+    let bind_addr = normalize_bind_addr(listen_addr);
+    let sock = Arc::new(UdpSocket::bind(&bind_addr).await?);
     tracing::info!(
         "vks beacon dns: authoritative for {zone:?} on {}",
         sock.local_addr()?
@@ -401,7 +412,7 @@ pub async fn handle_beacon_query(
 
             if !selector.is_empty() {
                 if !watch_srv.validate_short_id(beacon_short_id) {
-                    tracing::warn!(
+                    tracing::debug!(
                         "vks beacon dns: query name={name:?} REJECTED (bad shortid {beacon_short_id:?})"
                     );
                 } else if let Some(room_key) = watch_srv.match_room_key(selector, beacon_short_id) {

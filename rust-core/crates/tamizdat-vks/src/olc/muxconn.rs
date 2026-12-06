@@ -358,8 +358,21 @@ impl AsyncWrite for MuxConn {
             .keys
             .seal(buf, this.inner.aad)
             .map_err(|e| io::Error::other(format!("encrypt: {e}")))?;
-        (this.inner.send)(&sealed).map_err(|e| io::Error::other(format!("send: {e}")))?;
-        Poll::Ready(Ok(buf.len()))
+        match (this.inner.send)(&sealed) {
+            Ok(()) => Poll::Ready(Ok(buf.len())),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                let sleep = this
+                    .write_wait
+                    .get_or_insert_with(|| Box::pin(tokio::time::sleep(Duration::from_millis(2))));
+                if sleep.as_mut().poll(cx).is_pending() {
+                    return Poll::Pending;
+                }
+                this.write_wait = None;
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
+            Err(e) => Poll::Ready(Err(io::Error::other(format!("send: {e}")))),
+        }
     }
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {

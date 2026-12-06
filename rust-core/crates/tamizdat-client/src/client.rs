@@ -486,7 +486,8 @@ impl Client {
                     fingerprint: Some(fp),
                     tcp_keepalive: shared.config.tcp_keepalive,
                 };
-                let stream = dial_authenticated_with_options(
+                let t0 = std::time::Instant::now();
+                let stream = match dial_authenticated_with_options(
                     &shared.config.server_addr,
                     &sni,
                     &identity,
@@ -494,19 +495,46 @@ impl Client {
                     &shared.session_id_cache,
                 )
                 .await
-                .map_err(|e| e.to_string())?;
+                {
+                    Ok(s) => s,
+                    Err(e) => {
+                        tracing::warn!(
+                            "h2 transport dial failed: server={} sni={} err={e}",
+                            shared.config.server_addr,
+                            sni
+                        );
+                        return Err(e.to_string());
+                    }
+                };
 
-                let tr = H2Transport::connect_over_with_config(
+                let tr = match H2Transport::connect_over_with_config(
                     stream,
                     shared.config.server_addr.clone(),
-                    sni,
+                    sni.clone(),
                     shared.config.max_streams_per_conn,
                     shared.config.record_fragmentation,
                     shared.config.drain_timeout,
                     shared.config.h2_config,
                 )
                 .await
-                .map_err(|e| e.to_string())?;
+                {
+                    Ok(tr) => tr,
+                    Err(e) => {
+                        tracing::warn!(
+                            "h2 transport connect failed: server={} sni={} err={e}",
+                            shared.config.server_addr,
+                            sni
+                        );
+                        return Err(e.to_string());
+                    }
+                };
+                tracing::info!(
+                    "h2 transport connected: server={} sni={} fp={:?} rtt={}ms",
+                    shared.config.server_addr,
+                    sni,
+                    fp,
+                    t0.elapsed().as_millis()
+                );
 
                 if shared.config.bundle_enabled
                     && shared

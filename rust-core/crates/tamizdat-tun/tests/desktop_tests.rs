@@ -58,6 +58,19 @@ fn health_classifier_and_network_fingerprint_invariance() {
         classify_connection_log("cleanup warning: optional error ignored"),
         ConnectionLogSignal::Neutral
     );
+    assert_eq!(
+        classify_connection_log(
+            "dropped 18 UDP/junk 0 IPv6 flows; 0 dials retried after transient transport failure (last 10s)"
+        ),
+        ConnectionLogSignal::Neutral
+    );
+    assert_eq!(
+        classify_connection_log(
+            "dropped 3 UDP/junk 0 IPv6 flows; 5 dials retried after transient transport failure (last 10s)"
+        ),
+        ConnectionLogSignal::Degraded
+    );
+    assert!(on_ready_hit("auto-route: default 0.0.0.0/0 via TUN ifIndex=43 gw=10.255.0.1"));
     assert!(on_ready_hit("auto-routing configured on Samizdat"));
     assert!(!on_ready_hit("TUN up: name=Samizdat"));
 

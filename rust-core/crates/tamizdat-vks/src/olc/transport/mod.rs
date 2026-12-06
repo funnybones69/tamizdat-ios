@@ -15,7 +15,7 @@ use parking_lot::RwLock;
 
 use crate::olc::engine::{self, EngineSession};
 
-pub const MAX_FPS: u32 = 240;
+pub const MAX_FPS: u32 = 500;
 
 pub fn normalize_fps(fps: u32, default_fps: u32) -> u32 {
     if fps == 0 {

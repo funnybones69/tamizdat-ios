@@ -5,13 +5,14 @@
 //! Kept cross-platform via [`CommandRunner`] so nftables script generation,
 //! dry-run/apply/rollback, and fake-IP matcher swap are unit-tested on all OSes.
 
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use ipnet::{Ipv4Net, Ipv6Net};
@@ -19,14 +20,18 @@ use parking_lot::{Mutex, RwLock};
 use tamizdat_fakeip::{answer_query, Table as FakeIpTable};
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::Notify;
+use tokio::sync::{oneshot, Notify, Semaphore};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
 use super::dns_forwarder::{read_tcp_message, write_tcp_message, DnsForwarder};
+use super::dnsmasq_state::{
+    clean_dnsmasq_snapshot, read_dnsmasq_state, unique_strings, DnsmasqSnapshot,
+    LEGACY_LOCAL_DNS_STATE, LOCAL_DNS_STATE,
+};
 use super::dnsplan::dns_plan_fingerprint;
-use super::fakeip_match::PolicyDomainMatcher;
-use super::manager::LocalTunConfig;
+use super::fakeip_match::{PolicyDomainMatcher, RealIpDomainClassifier};
+use super::manager::{is_safe_interface_name, LocalTunConfig};
 use super::policy::{
     build_ingress_policy, enforce_china_dns_group_limit, IngressAction, IngressPolicy,
     IngressPortRange, IngressRule,
@@ -121,11 +126,18 @@ impl CommandRunner for SystemCommandRunner {
                 let _ = child_stdin.write_all(input).await;
             }
         }
-        let output = timeout(Duration::from_secs(3), child.wait_with_output())
+        let cmd_timeout = if program.starts_with("/etc/init.d/") {
+            Duration::from_secs(45)
+        } else if program == "nft" {
+            Duration::from_secs(30)
+        } else {
+            Duration::from_secs(5)
+        };
+        let output = timeout(cmd_timeout, child.wait_with_output())
             .await
             .map_err(|_| CommandError {
                 command: cmd_str.clone(),
-                output: "command timed out after 3s".to_string(),
+                output: format!("command timed out after {}s", cmd_timeout.as_secs()),
                 not_found_exe: false,
             })?
             .map_err(|e| CommandError {
@@ -236,12 +248,12 @@ pub fn render_selective_nft_config(
             }
             let _ = writeln!(
                 b,
-                "  set r{}4 {{ type ipv4_addr; flags interval; }}",
+                "  set r{}4 {{ type ipv4_addr; timeout 1d; }}",
                 rule.index
             );
             let _ = writeln!(
                 b,
-                "  set r{}6 {{ type ipv6_addr; flags interval; }}",
+                "  set r{}6 {{ type ipv6_addr; timeout 1d; }}",
                 rule.index
             );
             continue;
@@ -354,6 +366,28 @@ pub fn render_selective_nft_config(
     b
 }
 
+/// Expand a primary LAN interface (e.g. `br-lan`) with its Linux bridge member
+/// ports from `/sys/class/net/<primary>/brif` (matching Go `localSourceInterfaces`).
+pub fn local_source_interfaces(primary: &str) -> Vec<String> {
+    let mut out = vec![primary.to_string()];
+    let brif = std::path::Path::new("/sys/class/net")
+        .join(primary)
+        .join("brif");
+    if let Ok(entries) = std::fs::read_dir(brif) {
+        for entry in entries.flatten() {
+            if let Ok(name) = entry.file_name().into_string() {
+                let trimmed = name.trim();
+                if is_safe_interface_name(trimmed) {
+                    out.push(trimmed.to_string());
+                }
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
 /// Generates an atomic hot-apply batch (`flush table` + base table without staged
 /// killswitch hooks + active `prerouting` and `dns_prerouting` hooks) matching Go
 /// `selectiveRouteController.nftConfigActive`.
@@ -364,6 +398,19 @@ pub fn render_selective_nft_config_active(
 ) -> String {
     let mut b = String::new();
     let _ = writeln!(b, "flush table inet {LOCAL_NFT_TABLE}");
+    b.push_str(&render_selective_nft_config_fresh_active(cfg, policy, ifaces));
+    b
+}
+
+/// Generates a fresh active `nft` table (base table + active `prerouting` and
+/// `dns_prerouting` hooks, WITHOUT a leading `flush table`) for initial `setup()`
+/// after `nft delete table`.
+pub fn render_selective_nft_config_fresh_active(
+    cfg: &LocalTunConfig,
+    policy: &IngressPolicy,
+    ifaces: &[String],
+) -> String {
+    let mut b = String::new();
     let mut base_cfg = cfg.clone();
     base_cfg.fail_closed = false;
     b.push_str(&render_selective_nft_config(&base_cfg, policy, ifaces));
@@ -660,19 +707,7 @@ async fn serve_fake_dns_tcp(
     }
 }
 
-async fn answer_or_forward(
-    table: &FakeIpTable,
-    matcher: &RwLock<PolicyDomainMatcher>,
-    upstream: &str,
-    query: &[u8],
-) -> Vec<u8> {
-    let synthetic = {
-        let m = matcher.read();
-        answer_query(table, query, |d| m.matches(d))
-    };
-    if let Some(resp) = synthetic {
-        return resp;
-    }
+async fn forward_to_upstream(upstream: &str, query: &[u8]) -> Vec<u8> {
     let Ok(sock) = UdpSocket::bind("127.0.0.1:0").await else {
         return Vec::new();
     };
@@ -686,6 +721,571 @@ async fn answer_or_forward(
     }
 }
 
+async fn answer_or_forward(
+    table: &FakeIpTable,
+    matcher: &RwLock<PolicyDomainMatcher>,
+    upstream: &str,
+    query: &[u8],
+) -> Vec<u8> {
+    let synthetic = {
+        let m = matcher.read();
+        answer_query(table, query, |d| m.matches(d))
+    };
+    if let Some(resp) = synthetic {
+        return resp;
+    }
+    forward_to_upstream(upstream, query).await
+}
+
+const REAL_DNS_NFT_DEDUP_CAP: usize = 16_384;
+const REAL_DNS_NFT_REFRESH_MARGIN: Duration = Duration::from_secs(60);
+const REAL_DNS_NFT_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
+const REAL_DNS_MAX_INFLIGHT: usize = 64;
+
+#[derive(Default)]
+struct NftBatchPending {
+    entries: BTreeMap<(usize, IpAddr), u32>,
+    waiters: Vec<oneshot::Sender<()>>,
+}
+
+/// Serialized, coalescing nftables set-element writer with an in-memory TTL
+/// dedup cache. Guarantees at most ONE `nft -f -` child process executes at any
+/// time across the entire server (preventing OOM on low-RAM routers whose nft
+/// tables contain >10k GeoIP prefixes) while skipping already-fresh entries.
+pub struct NftElementBatcher {
+    dedup: Arc<Mutex<HashMap<(usize, IpAddr), Instant>>>,
+    pending: Arc<Mutex<NftBatchPending>>,
+    notify: Arc<Notify>,
+    shutdown: Arc<Notify>,
+    worker: JoinHandle<()>,
+}
+
+impl NftElementBatcher {
+    pub fn start(runner: Arc<dyn CommandRunner>) -> Self {
+        let dedup = Arc::new(Mutex::new(HashMap::new()));
+        let pending = Arc::new(Mutex::new(NftBatchPending::default()));
+        let notify = Arc::new(Notify::new());
+        let shutdown = Arc::new(Notify::new());
+
+        let worker = {
+            let dedup = Arc::clone(&dedup);
+            let pending = Arc::clone(&pending);
+            let notify = Arc::clone(&notify);
+            let shutdown = Arc::clone(&shutdown);
+            tokio::spawn(async move {
+                loop {
+                    let (entries, waiters) = {
+                        let mut p = pending.lock();
+                        if p.entries.is_empty() && p.waiters.is_empty() {
+                            (BTreeMap::new(), Vec::new())
+                        } else {
+                            (
+                                std::mem::take(&mut p.entries),
+                                std::mem::take(&mut p.waiters),
+                            )
+                        }
+                    };
+                    if entries.is_empty() {
+                        for w in waiters {
+                            let _ = w.send(());
+                        }
+                        tokio::select! {
+                            _ = shutdown.notified() => break,
+                            _ = notify.notified() => continue,
+                        }
+                    }
+
+                    let batch = format_nft_element_batch(&entries);
+                    let mut ok = true;
+                    if !batch.is_empty() {
+                        if let Err(err) =
+                            runner.run(Some(batch.as_bytes()), "nft", &["-f", "-"]).await
+                        {
+                            ok = false;
+                            tracing::debug!("real-ip dns nft batch populate failed: {err}");
+                        }
+                    }
+                    if ok {
+                        let now = Instant::now();
+                        let mut cache = dedup.lock();
+                        if cache.len().saturating_add(entries.len()) > REAL_DNS_NFT_DEDUP_CAP {
+                            cache.retain(|_, exp| *exp > now);
+                            if cache.len().saturating_add(entries.len()) > REAL_DNS_NFT_DEDUP_CAP {
+                                cache.clear();
+                            }
+                        }
+                        for ((idx, ip), ttl) in entries {
+                            let exp = now + Duration::from_secs(u64::from(ttl));
+                            cache
+                                .entry((idx, ip))
+                                .and_modify(|cur| {
+                                    if exp > *cur {
+                                        *cur = exp;
+                                    }
+                                })
+                                .or_insert(exp);
+                        }
+                    }
+                    for w in waiters {
+                        let _ = w.send(());
+                    }
+                }
+            })
+        };
+
+        Self {
+            dedup,
+            pending,
+            notify,
+            shutdown,
+            worker,
+        }
+    }
+
+    /// Pre-seed the dedup cache with elements already inserted into nftables
+    /// (e.g., from `real-dns-evidence.json` warm-up).
+    pub fn seed_known(&self, entries: impl IntoIterator<Item = (usize, IpAddr, u32)>) {
+        let now = Instant::now();
+        let mut cache = self.dedup.lock();
+        for (idx, ip, ttl) in entries {
+            if cache.len() >= REAL_DNS_NFT_DEDUP_CAP {
+                break;
+            }
+            let exp = now + Duration::from_secs(u64::from(ttl));
+            cache
+                .entry((idx, ip))
+                .and_modify(|cur| {
+                    if exp > *cur {
+                        *cur = exp;
+                    }
+                })
+                .or_insert(exp);
+        }
+    }
+
+    /// Clear cached element expirations after an nftables table flush/reload.
+    pub fn clear_cache(&self) {
+        self.dedup.lock().clear();
+    }
+
+    /// Enqueue `(rule_idx, ip, ttl)` updates for any elements not already fresh
+    /// in nftables and wait (up to `REAL_DNS_NFT_WAIT_TIMEOUT`) for the
+    /// serialized worker batch to commit.
+    pub async fn populate(&self, rule_indices: &[usize], ips: &[(IpAddr, u32)]) {
+        if rule_indices.is_empty() || ips.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let mut needed: Vec<((usize, IpAddr), u32)> = Vec::new();
+        {
+            let cache = self.dedup.lock();
+            for &idx in rule_indices {
+                for &(ip, ttl) in ips {
+                    let fresh = cache
+                        .get(&(idx, ip))
+                        .map(|exp| exp.saturating_duration_since(now) > REAL_DNS_NFT_REFRESH_MARGIN)
+                        .unwrap_or(false);
+                    if !fresh {
+                        needed.push(((idx, ip), ttl));
+                    }
+                }
+            }
+        }
+        if needed.is_empty() {
+            return;
+        }
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut p = self.pending.lock();
+            for (key, ttl) in needed {
+                p.entries
+                    .entry(key)
+                    .and_modify(|cur| {
+                        if ttl > *cur {
+                            *cur = ttl;
+                        }
+                    })
+                    .or_insert(ttl);
+            }
+            p.waiters.push(tx);
+        }
+        self.notify.notify_one();
+        let _ = timeout(REAL_DNS_NFT_WAIT_TIMEOUT, rx).await;
+    }
+
+    pub fn close(&self) {
+        self.shutdown.notify_waiters();
+        self.worker.abort();
+    }
+}
+
+fn format_nft_element_batch(entries: &BTreeMap<(usize, IpAddr), u32>) -> String {
+    let mut by_v4: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+    let mut by_v6: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+    for (&(idx, ip), &ttl) in entries {
+        match ip {
+            IpAddr::V4(a) => by_v4
+                .entry(idx)
+                .or_default()
+                .push(format!("{a} timeout {ttl}s")),
+            IpAddr::V6(a) => by_v6
+                .entry(idx)
+                .or_default()
+                .push(format!("{a} timeout {ttl}s")),
+        }
+    }
+    let mut batch = String::new();
+    for (idx, elems) in by_v4 {
+        let _ = writeln!(
+            batch,
+            "add element inet {LOCAL_NFT_TABLE} r{idx}4 {{ {} }}",
+            elems.join(", ")
+        );
+    }
+    for (idx, elems) in by_v6 {
+        let _ = writeln!(
+            batch,
+            "add element inet {LOCAL_NFT_TABLE} r{idx}6 {{ {} }}",
+            elems.join(", ")
+        );
+    }
+    batch
+}
+
+/// Real-IP DNS server proxying to `DnsForwarder` and populating per-rule
+/// nftables sets (`r<N>4` / `r<N>6` with TTL timeout) via a single serialized
+/// [`NftElementBatcher`] BEFORE returning the DNS reply to `dnsmasq`.
+pub struct SwappableRealDnsServer {
+    port: u16,
+    classifier: Arc<RwLock<RealIpDomainClassifier>>,
+    batcher: Arc<NftElementBatcher>,
+    shutdown: Arc<Notify>,
+    udp_task: JoinHandle<()>,
+    tcp_task: JoinHandle<()>,
+}
+
+impl SwappableRealDnsServer {
+    pub async fn start(
+        initial_classifier: RealIpDomainClassifier,
+        upstream_addr: SocketAddr,
+        runner: Arc<dyn CommandRunner>,
+        initial_warmed: Vec<(usize, IpAddr, u32)>,
+    ) -> io::Result<Self> {
+        let udp = UdpSocket::bind("127.0.0.1:0").await?;
+        let port = udp.local_addr()?.port();
+        let tcp = TcpListener::bind(("127.0.0.1", port)).await?;
+        let classifier = Arc::new(RwLock::new(initial_classifier));
+        let batcher = Arc::new(NftElementBatcher::start(runner));
+        if !initial_warmed.is_empty() {
+            batcher.seed_known(initial_warmed);
+        }
+        let inflight = Arc::new(Semaphore::new(REAL_DNS_MAX_INFLIGHT));
+        let shutdown = Arc::new(Notify::new());
+        let udp = Arc::new(udp);
+        let upstream = upstream_addr.to_string();
+
+        let udp_task = {
+            let udp = Arc::clone(&udp);
+            let classifier = Arc::clone(&classifier);
+            let batcher = Arc::clone(&batcher);
+            let inflight = Arc::clone(&inflight);
+            let shutdown = Arc::clone(&shutdown);
+            let upstream = upstream.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                loop {
+                    let (n, peer) = tokio::select! {
+                        _ = shutdown.notified() => break,
+                        res = udp.recv_from(&mut buf) => match res {
+                            Ok(pair) => pair,
+                            Err(_) => break,
+                        }
+                    };
+                    let Ok(permit) = Arc::clone(&inflight).try_acquire_owned() else {
+                        continue;
+                    };
+                    let query = buf[..n].to_vec();
+                    let udp = Arc::clone(&udp);
+                    let classifier = Arc::clone(&classifier);
+                    let batcher = Arc::clone(&batcher);
+                    let upstream = upstream.clone();
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        let resp =
+                            forward_and_populate_nft(&classifier, &upstream, &batcher, &query)
+                                .await;
+                        if !resp.is_empty() {
+                            let _ = udp.send_to(&resp, peer).await;
+                        }
+                    });
+                }
+            })
+        };
+
+        let tcp_task = {
+            let classifier = Arc::clone(&classifier);
+            let batcher = Arc::clone(&batcher);
+            let inflight = Arc::clone(&inflight);
+            let shutdown = Arc::clone(&shutdown);
+            tokio::spawn(async move {
+                loop {
+                    let (stream, _) = tokio::select! {
+                        _ = shutdown.notified() => break,
+                        res = tcp.accept() => match res {
+                            Ok(pair) => pair,
+                            Err(_) => break,
+                        }
+                    };
+                    let Ok(permit) = Arc::clone(&inflight).try_acquire_owned() else {
+                        continue;
+                    };
+                    let classifier = Arc::clone(&classifier);
+                    let batcher = Arc::clone(&batcher);
+                    let upstream = upstream.clone();
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        serve_real_dns_tcp(stream, classifier, upstream, batcher).await;
+                    });
+                }
+            })
+        };
+
+        Ok(Self {
+            port,
+            classifier,
+            batcher,
+            shutdown,
+            udp_task,
+            tcp_task,
+        })
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    pub fn swap_classifier(&self, next: RealIpDomainClassifier) {
+        *self.classifier.write() = next;
+        self.batcher.clear_cache();
+    }
+
+    pub async fn close(self) {
+        self.shutdown.notify_waiters();
+        self.udp_task.abort();
+        self.tcp_task.abort();
+        self.batcher.close();
+    }
+}
+
+async fn serve_real_dns_tcp(
+    mut stream: TcpStream,
+    classifier: Arc<RwLock<RealIpDomainClassifier>>,
+    upstream: String,
+    batcher: Arc<NftElementBatcher>,
+) {
+    loop {
+        let Ok(Ok(query)) = timeout(Duration::from_secs(5), read_tcp_message(&mut stream)).await
+        else {
+            return;
+        };
+        let resp = forward_and_populate_nft(&classifier, &upstream, &batcher, &query).await;
+        if resp.is_empty() || write_tcp_message(&mut stream, &resp).await.is_err() {
+            return;
+        }
+    }
+}
+
+fn decode_dns_qname(msg: &[u8]) -> Option<(String, usize)> {
+    if msg.len() < 12 {
+        return None;
+    }
+    let qdcount = u16::from_be_bytes([msg[4], msg[5]]);
+    if qdcount == 0 {
+        return None;
+    }
+    let mut off = 12usize;
+    let mut labels = Vec::new();
+    while off < msg.len() {
+        let len = msg[off] as usize;
+        if len == 0 {
+            off += 1;
+            break;
+        }
+        if (len & 0xc0) != 0 || off + 1 + len > msg.len() {
+            return None;
+        }
+        labels.push(String::from_utf8_lossy(&msg[off + 1..off + 1 + len]).to_ascii_lowercase());
+        off += 1 + len;
+    }
+    if off + 4 > msg.len() {
+        return None;
+    }
+    Some((labels.join("."), off + 4))
+}
+
+fn skip_dns_name_wire(buf: &[u8], mut off: usize) -> Option<usize> {
+    let mut jumps = 0u8;
+    while off < buf.len() {
+        let b = buf[off];
+        if b == 0 {
+            return Some(off + 1);
+        }
+        if (b & 0xc0) == 0xc0 {
+            if off + 1 >= buf.len() {
+                return None;
+            }
+            return Some(off + 2);
+        }
+        off += 1 + (b as usize);
+        jumps = jumps.saturating_add(1);
+        if jumps > 128 {
+            return None;
+        }
+    }
+    None
+}
+
+fn parse_dns_answer_ips(resp: &[u8]) -> (Option<String>, Vec<(std::net::IpAddr, u32)>) {
+    let Some((qname, mut off)) = decode_dns_qname(resp) else {
+        return (None, Vec::new());
+    };
+    let flags = u16::from_be_bytes([resp[2], resp[3]]);
+    if (flags & 0x8000) == 0 || (flags & 0x000f) != 0 {
+        return (Some(qname), Vec::new());
+    }
+    let qdcount = u16::from_be_bytes([resp[4], resp[5]]) as usize;
+    for _ in 1..qdcount {
+        let Some(next) = skip_dns_name_wire(resp, off) else {
+            return (Some(qname), Vec::new());
+        };
+        if next + 4 > resp.len() {
+            return (Some(qname), Vec::new());
+        }
+        off = next + 4;
+    }
+    let ancount = u16::from_be_bytes([resp[6], resp[7]]) as usize;
+    let mut ips = Vec::new();
+    for _ in 0..ancount {
+        let Some(next) = skip_dns_name_wire(resp, off) else {
+            break;
+        };
+        if next + 10 > resp.len() {
+            break;
+        }
+        let rtype = u16::from_be_bytes([resp[next], resp[next + 1]]);
+        let rclass = u16::from_be_bytes([resp[next + 2], resp[next + 3]]);
+        let ttl = u32::from_be_bytes([
+            resp[next + 4],
+            resp[next + 5],
+            resp[next + 6],
+            resp[next + 7],
+        ]);
+        let rdlen = u16::from_be_bytes([resp[next + 8], resp[next + 9]]) as usize;
+        let rdata_start = next + 10;
+        let rdata_end = rdata_start + rdlen;
+        if rdata_end > resp.len() {
+            break;
+        }
+        let clamped_ttl = ttl.clamp(60, 86_400);
+        if rclass == 1 && rtype == 1 && rdlen == 4 {
+            let ip = std::net::Ipv4Addr::new(
+                resp[rdata_start],
+                resp[rdata_start + 1],
+                resp[rdata_start + 2],
+                resp[rdata_start + 3],
+            );
+            ips.push((std::net::IpAddr::V4(ip), clamped_ttl));
+        } else if rclass == 1 && rtype == 28 && rdlen == 16 {
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&resp[rdata_start..rdata_end]);
+            ips.push((
+                std::net::IpAddr::V6(std::net::Ipv6Addr::from(octets)),
+                clamped_ttl,
+            ));
+        }
+        off = rdata_end;
+    }
+    (Some(qname), ips)
+}
+
+async fn forward_and_populate_nft(
+    classifier: &Arc<RwLock<RealIpDomainClassifier>>,
+    upstream: &str,
+    batcher: &NftElementBatcher,
+    query: &[u8],
+) -> Vec<u8> {
+    let resp = forward_to_upstream(upstream, query).await;
+    if resp.is_empty() {
+        return resp;
+    }
+    let (Some(qname), ips) = parse_dns_answer_ips(&resp) else {
+        return resp;
+    };
+    if ips.is_empty() {
+        return resp;
+    }
+    let rule_indices = classifier.read().match_rule_indices(&qname);
+    if rule_indices.is_empty() {
+        return resp;
+    }
+    batcher.populate(&rule_indices, &ips).await;
+    resp
+}
+
+async fn warm_real_dns_evidence_into_nft(
+    classifier: &RealIpDomainClassifier,
+    runner: &Arc<dyn CommandRunner>,
+) -> Vec<(usize, IpAddr, u32)> {
+    let Ok(raw) = std::fs::read("/etc/tamizdat/real-dns-evidence.json") else {
+        return Vec::new();
+    };
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&raw) else {
+        return Vec::new();
+    };
+    let Some(queries) = val.get("queries").and_then(|q| q.as_array()) else {
+        return Vec::new();
+    };
+    let mut entries: BTreeMap<(usize, IpAddr), u32> = BTreeMap::new();
+    for q in queries {
+        let Some(name) = q.get("name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let indices = classifier.match_rule_indices(name);
+        if indices.is_empty() {
+            continue;
+        }
+        let Some(addrs) = q.get("addresses").and_then(|a| a.as_array()) else {
+            continue;
+        };
+        for a in addrs {
+            let Some(addr_s) = a.get("address").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let Ok(ip) = addr_s.parse::<IpAddr>() else {
+                continue;
+            };
+            for &idx in &indices {
+                entries.insert((idx, ip), 300);
+            }
+        }
+    }
+    let batch = format_nft_element_batch(&entries);
+    if batch.is_empty() {
+        return Vec::new();
+    }
+    let count = entries.len();
+    if let Err(e) = runner.run(Some(batch.as_bytes()), "nft", &["-f", "-"]).await {
+        tracing::warn!("real-dns evidence warm-up failed: {e}");
+        Vec::new()
+    } else {
+        tracing::info!("local TUN real-IP DNS warmed {count} element(s) from evidence");
+        entries
+            .into_iter()
+            .map(|((idx, ip), ttl)| (idx, ip, ttl))
+            .collect()
+    }
+}
+
 /// Optional callback hook invoked when real-IP ChinaDNS domain groups change
 /// during hot `apply_policy` (injectable for atomic rollback testing).
 pub type ChinaDnsUpdateHook = Arc<dyn Fn(&IngressPolicy) -> Result<(), String> + Send + Sync>;
@@ -694,6 +1294,7 @@ pub type ChinaDnsUpdateHook = Arc<dyn Fn(&IngressPolicy) -> Result<(), String> +
 pub struct SelectiveRouteController {
     cfg: LocalTunConfig,
     runner: Arc<dyn CommandRunner>,
+    manage_dnsmasq: bool,
     state: Mutex<SelectiveState>,
     dns_degraded: AtomicBool,
     china_dns_update_hook: Option<ChinaDnsUpdateHook>,
@@ -704,10 +1305,19 @@ struct SelectiveState {
     ifaces: Vec<String>,
     forwarder: Option<DnsForwarder>,
     fake_dns: Option<SwappableFakeDnsServer>,
+    real_dns: Option<SwappableRealDnsServer>,
 }
 
 impl SelectiveRouteController {
     pub fn new(cfg: LocalTunConfig, runner: Arc<dyn CommandRunner>) -> Self {
+        Self::new_with_host_dns(cfg, runner, false)
+    }
+
+    pub fn new_with_host_dns(
+        cfg: LocalTunConfig,
+        runner: Arc<dyn CommandRunner>,
+        manage_dnsmasq: bool,
+    ) -> Self {
         let primary = if cfg.interface.is_empty() {
             vec!["br-lan".to_string()]
         } else {
@@ -716,11 +1326,13 @@ impl SelectiveRouteController {
         Self {
             cfg,
             runner,
+            manage_dnsmasq,
             state: Mutex::new(SelectiveState {
                 policy: IngressPolicy::default(),
                 ifaces: primary,
                 forwarder: None,
                 fake_dns: None,
+                real_dns: None,
             }),
             dns_degraded: AtomicBool::new(false),
             china_dns_update_hook: None,
@@ -801,7 +1413,11 @@ impl SelectiveRouteController {
         if !self.cfg.fake_ip {
             enforce_china_dns_group_limit(&policy)?;
         }
-        let ifaces = vec![self.cfg.interface.clone()];
+        let ifaces = if self.manage_dnsmasq {
+            local_source_interfaces(&self.cfg.interface)
+        } else {
+            vec![self.cfg.interface.clone()]
+        };
 
         self.runner
             .run(
@@ -820,6 +1436,24 @@ impl SelectiveRouteController {
             .await
             .map_err(|e| e.to_string())?;
 
+        let _ = self
+            .runner
+            .run(
+                None,
+                "ip",
+                &[
+                    "-6",
+                    "rule",
+                    "del",
+                    "priority",
+                    LOCAL_PRIORITY,
+                    "fwmark",
+                    LOCAL_RULE_MARK,
+                    "lookup",
+                    LOCAL_TABLE_ID,
+                ],
+            )
+            .await;
         let _ = self
             .runner
             .run(
@@ -860,21 +1494,6 @@ impl SelectiveRouteController {
             return Err(e.to_string());
         }
 
-        let _ = self
-            .runner
-            .run(None, "nft", &["delete", "table", "inet", LOCAL_NFT_TABLE])
-            .await;
-
-        let active_nft = render_selective_nft_config_active(&self.cfg, &policy, &ifaces);
-        if let Err(e) = self
-            .runner
-            .run(Some(active_nft.as_bytes()), "nft", &["-f", "-"])
-            .await
-        {
-            let _ = self.cleanup().await;
-            return Err(e.to_string());
-        }
-
         if self.cfg.fake_ip {
             if let Some(table) = self.cfg.fake_table.clone() {
                 let fwd = DnsForwarder::start(self.cfg.dns_fallback_servers.clone())
@@ -884,18 +1503,200 @@ impl SelectiveRouteController {
                     &policy,
                     &self.cfg.fake_ip_bypass_domains,
                 );
-                let fake_dns = SwappableFakeDnsServer::start(table, matcher, fwd.addr())
-                    .await
-                    .map_err(|e| format!("start fake-IP DNS server: {e}"))?;
+                let fake_dns = match SwappableFakeDnsServer::start(table, matcher, fwd.addr()).await
+                {
+                    Ok(s) => s,
+                    Err(e) => {
+                        fwd.close().await;
+                        let _ = self.cleanup().await;
+                        return Err(format!("start fake-IP DNS server: {e}"));
+                    }
+                };
+                let fake_port = fake_dns.port();
+                let fwd_port = fwd.addr().port();
+                {
+                    let mut st = self.state.lock();
+                    st.forwarder = Some(fwd);
+                    st.fake_dns = Some(fake_dns);
+                }
+                if self.manage_dnsmasq {
+                    if let Err(e) = self.install_dnsmasq_frontend(fake_port).await {
+                        let _ = self.cleanup().await;
+                        return Err(format!("configure dnsmasq frontend: {e}"));
+                    }
+                }
+                tracing::info!(
+                    "local TUN fake plane: responder :{fake_port} -> forwarder :{fwd_port}"
+                );
+            }
+        }
+
+        let _ = self
+            .runner
+            .run(None, "nft", &["delete", "table", "inet", LOCAL_NFT_TABLE])
+            .await;
+
+        let active_nft = render_selective_nft_config_fresh_active(&self.cfg, &policy, &ifaces);
+        if let Err(e) = self
+            .runner
+            .run(Some(active_nft.as_bytes()), "nft", &["-f", "-"])
+            .await
+        {
+            let _ = self.cleanup().await;
+            return Err(e.to_string());
+        }
+
+        if !self.cfg.fake_ip && policy.dynamic_groups > 0 && self.manage_dnsmasq {
+            let fwd = DnsForwarder::start(self.cfg.dns_fallback_servers.clone())
+                .await
+                .map_err(|e| format!("start real-IP DNS forwarder: {e}"))?;
+            let classifier = RealIpDomainClassifier::from_policy(&policy);
+            let warmed = warm_real_dns_evidence_into_nft(&classifier, &self.runner).await;
+            let real_dns = match SwappableRealDnsServer::start(
+                classifier,
+                fwd.addr(),
+                Arc::clone(&self.runner),
+                warmed,
+            )
+            .await
+            {
+                Ok(s) => s,
+                Err(e) => {
+                    fwd.close().await;
+                    let _ = self.cleanup().await;
+                    return Err(format!("start real-IP DNS responder: {e}"));
+                }
+            };
+            let real_port = real_dns.port();
+            let fwd_port = fwd.addr().port();
+            {
                 let mut st = self.state.lock();
                 st.forwarder = Some(fwd);
-                st.fake_dns = Some(fake_dns);
+                st.real_dns = Some(real_dns);
             }
+            if let Err(e) = self.install_dnsmasq_frontend(real_port).await {
+                let _ = self.cleanup().await;
+                return Err(format!("configure dnsmasq frontend (real-IP): {e}"));
+            }
+            tracing::info!(
+                "local TUN real-IP DNS plane: responder :{real_port} -> forwarder :{fwd_port}"
+            );
         }
 
         let mut st = self.state.lock();
         st.policy = policy;
         st.ifaces = ifaces;
+        Ok(())
+    }
+
+    async fn install_dnsmasq_frontend(&self, port: u16) -> Result<(), String> {
+        let saved = read_dnsmasq_state()?;
+        let mut snapshot = if let Some(s) = saved {
+            s
+        } else {
+            let servers_raw = self
+                .runner
+                .run(None, "uci", &["-q", "get", "dhcp.@dnsmasq[0].server"])
+                .await
+                .unwrap_or_default();
+            let strict_res = self
+                .runner
+                .run(None, "uci", &["-q", "get", "dhcp.@dnsmasq[0].strictorder"])
+                .await;
+            DnsmasqSnapshot {
+                servers: servers_raw
+                    .split_whitespace()
+                    .map(str::to_string)
+                    .collect(),
+                strict_order: strict_res.as_deref().unwrap_or("").trim().to_string(),
+                strict_order_set: strict_res.is_ok(),
+                managed_servers: Vec::new(),
+            }
+        };
+        snapshot = clean_dnsmasq_snapshot(snapshot);
+        let managed = format!("127.0.0.1#{port}");
+        snapshot.managed_servers = vec![managed.clone()];
+        let state_bytes =
+            serde_json::to_vec(&snapshot).map_err(|e| format!("marshal dnsmasq state: {e}"))?;
+        std::fs::create_dir_all("/etc/tamizdat")
+            .map_err(|e| format!("create /etc/tamizdat: {e}"))?;
+        let tmp = format!("{LOCAL_DNS_STATE}.tmp");
+        std::fs::write(&tmp, &state_bytes).map_err(|e| format!("write {tmp}: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        }
+        std::fs::rename(&tmp, LOCAL_DNS_STATE)
+            .map_err(|e| format!("rename dnsmasq state: {e}"))?;
+        let _ = std::fs::remove_file(LEGACY_LOCAL_DNS_STATE);
+
+        let _ = self
+            .runner
+            .run(None, "uci", &["-q", "delete", "dhcp.@dnsmasq[0].server"])
+            .await;
+        let server_arg = format!("dhcp.@dnsmasq[0].server={managed}");
+        self.runner
+            .run(None, "uci", &["add_list", &server_arg])
+            .await
+            .map_err(|e| e.to_string())?;
+        self.runner
+            .run(None, "uci", &["set", "dhcp.@dnsmasq[0].strictorder=1"])
+            .await
+            .map_err(|e| e.to_string())?;
+        self.runner
+            .run(None, "uci", &["commit", "dhcp"])
+            .await
+            .map_err(|e| e.to_string())?;
+        self.runner
+            .run(None, "/etc/init.d/dnsmasq", &["restart"])
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    async fn restore_dnsmasq_frontend(&self) -> Result<(), String> {
+        let Some(saved) = read_dnsmasq_state()? else {
+            return Ok(());
+        };
+        let snapshot = clean_dnsmasq_snapshot(saved);
+        let _ = self
+            .runner
+            .run(None, "uci", &["-q", "delete", "dhcp.@dnsmasq[0].server"])
+            .await;
+        let mut errs = Vec::new();
+        for server in unique_strings(&snapshot.servers) {
+            let arg = format!("dhcp.@dnsmasq[0].server={server}");
+            if let Err(e) = self.runner.run(None, "uci", &["add_list", &arg]).await {
+                errs.push(e.to_string());
+            }
+        }
+        if snapshot.strict_order_set {
+            let arg = format!("dhcp.@dnsmasq[0].strictorder={}", snapshot.strict_order);
+            if let Err(e) = self.runner.run(None, "uci", &["set", &arg]).await {
+                errs.push(e.to_string());
+            }
+        } else {
+            let _ = self
+                .runner
+                .run(None, "uci", &["-q", "delete", "dhcp.@dnsmasq[0].strictorder"])
+                .await;
+        }
+        if let Err(e) = self.runner.run(None, "uci", &["commit", "dhcp"]).await {
+            errs.push(e.to_string());
+        }
+        if let Err(e) = self
+            .runner
+            .run(None, "/etc/init.d/dnsmasq", &["restart"])
+            .await
+        {
+            errs.push(e.to_string());
+        }
+        if !errs.is_empty() {
+            return Err(errs.join("; "));
+        }
+        let _ = std::fs::remove_file(LOCAL_DNS_STATE);
+        let _ = std::fs::remove_file(LEGACY_LOCAL_DNS_STATE);
         Ok(())
     }
 
@@ -953,12 +1754,21 @@ impl SelectiveRouteController {
             errs.push(e);
         }
 
-        let (fwd, fake_dns) = {
+        if self.manage_dnsmasq {
+            if let Err(e) = self.restore_dnsmasq_frontend().await {
+                errs.push(e);
+            }
+        }
+
+        let (fwd, fake_dns, real_dns) = {
             let mut st = self.state.lock();
-            (st.forwarder.take(), st.fake_dns.take())
+            (st.forwarder.take(), st.fake_dns.take(), st.real_dns.take())
         };
         if let Some(f) = fake_dns {
             f.close().await;
+        }
+        if let Some(r) = real_dns {
+            r.close().await;
         }
         if let Some(f) = fwd {
             f.close().await;
@@ -1019,11 +1829,14 @@ impl SelectiveRouteController {
             .await
             .map_err(|e| format!("nft apply failed (old policy preserved): {e}"))?;
 
-        // Phase 2: swap fake-IP DNS matcher atomically.
+        // Phase 2: swap fake-IP / real-IP DNS matchers atomically.
         {
             let st = self.state.lock();
             if let Some(fake_dns) = st.fake_dns.as_ref() {
                 fake_dns.swap_matcher(new_matcher);
+            }
+            if let Some(real_dns) = st.real_dns.as_ref() {
+                real_dns.swap_classifier(RealIpDomainClassifier::from_policy(&new_policy));
             }
         }
 

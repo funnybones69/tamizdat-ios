@@ -29,15 +29,51 @@ use tracing::debug;
 use super::dialer_native::NativeDialer;
 use super::options::{FlowMetadata, NetworkKind, Options, TunDevice};
 
-const DEFAULT_TCP_BUFFER: usize = 64 * 1024;
+const DEFAULT_TCP_BUFFER: usize = 256 * 1024;
+const LOW_MEMORY_TCP_BUFFER: usize = 32 * 1024;
+const DEFAULT_TCP_CHUNK_SIZE: usize = 32 * 1024;
+const LOW_MEMORY_TCP_CHUNK_SIZE: usize = 16 * 1024;
 const DEFAULT_UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const DNS_UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 const DNS_LANE_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const DNS_TXID_STALE_TIMEOUT: Duration = Duration::from_secs(10);
 const TCP_SOCKET_IDLE_TIMEOUT: SmolDuration = SmolDuration::from_secs(120);
 const TCP_SOCKET_KEEPALIVE: SmolDuration = SmolDuration::from_secs(30);
+const TCP_HANDSHAKE_STALE_TIMEOUT: Duration = Duration::from_secs(15);
+const TCP_FLOW_HARD_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const UPSTREAM_CHAN_CAP: usize = 32;
-const DOWNSTREAM_CHAN_CAP: usize = 16;
+const DOWNSTREAM_CHAN_CAP: usize = 32;
+const LOW_MEM_UPSTREAM_CHAN_CAP: usize = 16;
+const LOW_MEM_DOWNSTREAM_CHAN_CAP: usize = 8;
+
+fn is_low_memory_host() -> bool {
+    if let Ok(raw) = std::env::var("TAMIZDAT_LOW_MEMORY") {
+        let v = raw.trim().to_ascii_lowercase();
+        if matches!(v.as_str(), "1" | "true" | "yes" | "on") {
+            return true;
+        }
+        if matches!(v.as_str(), "0" | "false" | "no" | "off") {
+            return false;
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(raw) = std::fs::read_to_string("/proc/meminfo") {
+            for line in raw.lines() {
+                if let Some(rest) = line.strip_prefix("MemTotal:") {
+                    if let Some(kb) = rest
+                        .split_whitespace()
+                        .next()
+                        .and_then(|s| s.parse::<u64>().ok())
+                    {
+                        return kb < 768 * 1024;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
 const NON_DNS_UDP_RECV_BUF: usize = 4096;
 const POLL_DELAY_MIN: Duration = Duration::from_millis(1);
 const POLL_DELAY_ACTIVE_MAX: Duration = Duration::from_millis(250);
@@ -271,6 +307,8 @@ struct TcpFlowState {
     upstream_eof: bool,
     local_eof_sent: bool,
     aborted: bool,
+    created_at: Instant,
+    last_active: Instant,
 }
 
 struct UdpFlowState {
@@ -332,15 +370,36 @@ async fn run_netstack_loop(
     stopped: Arc<AtomicBool>,
 ) -> io::Result<()> {
     let mtu = opts.mtu.max(576);
+    let low_mem = is_low_memory_host();
+    let default_buf = if low_mem {
+        LOW_MEMORY_TCP_BUFFER
+    } else {
+        DEFAULT_TCP_BUFFER
+    };
     let tcp_rx_size = if opts.tcp_receive_buffer_size > 0 {
         opts.tcp_receive_buffer_size
     } else {
-        DEFAULT_TCP_BUFFER
+        default_buf
     };
     let tcp_tx_size = if opts.tcp_send_buffer_size > 0 {
         opts.tcp_send_buffer_size
     } else {
-        DEFAULT_TCP_BUFFER
+        default_buf
+    };
+    let up_chan_cap = if low_mem {
+        LOW_MEM_UPSTREAM_CHAN_CAP
+    } else {
+        UPSTREAM_CHAN_CAP
+    };
+    let down_chan_cap = if low_mem {
+        LOW_MEM_DOWNSTREAM_CHAN_CAP
+    } else {
+        DOWNSTREAM_CHAN_CAP
+    };
+    let tcp_chunk_size = if low_mem {
+        LOW_MEMORY_TCP_CHUNK_SIZE
+    } else {
+        DEFAULT_TCP_CHUNK_SIZE
     };
     let udp_idle_timeout = if opts.udp_idle_timeout.is_zero() {
         DEFAULT_UDP_IDLE_TIMEOUT
@@ -424,6 +483,9 @@ async fn run_netstack_loop(
                     shutdown_rx: &flow_shutdown_rx,
                     tcp_rx_size,
                     tcp_tx_size,
+                    up_chan_cap,
+                    down_chan_cap,
+                    tcp_chunk_size,
                     udp_idle_timeout,
                     drop_quic: opts.drop_quic,
                     debug_log: opts.debug,
@@ -500,6 +562,46 @@ async fn run_netstack_loop(
                         .tunnels_udp_closed
                         .fetch_add(dns_evicted as i64, Ordering::Relaxed);
                 }
+
+                // Reap stuck smoltcp sockets: `TcpState::Listen` never triggers
+                // smoltcp's built-in timeout, so incomplete SYNs would otherwise
+                // retain rx/tx buffers forever. Also enforce a hard idle bound.
+                let mut stale_tcp = Vec::new();
+                for (&key, flow) in tcp_flows.iter_mut() {
+                    let sock = sockets.get_mut::<TcpSocket>(flow.handle);
+                    let st = sock.state();
+                    let stuck_handshake = matches!(st, TcpState::Listen | TcpState::SynReceived)
+                        && now.saturating_duration_since(flow.created_at)
+                            >= TCP_HANDSHAKE_STALE_TIMEOUT;
+                    let hard_idle = now.saturating_duration_since(flow.last_active)
+                        >= TCP_FLOW_HARD_IDLE_TIMEOUT;
+                    if stuck_handshake || hard_idle {
+                        flow.aborted = true;
+                        flow.to_upstream = None;
+                        flow.downstream_buf.clear();
+                        flow.downstream_off = 0;
+                        let _ = flow.abort_tx.send(true);
+                        sock.abort();
+                        stale_tcp.push(key);
+                    }
+                }
+                for key in stale_tcp {
+                    if let Some(flow) = tcp_flows.remove(&key) {
+                        sockets.remove(flow.handle);
+                        global_telemetry()
+                            .tunnels_tcp_closed
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                if tcp_flows.capacity() > 256 && tcp_flows.len() * 4 < tcp_flows.capacity() {
+                    tcp_flows.shrink_to_fit();
+                }
+                if udp_flows.capacity() > 256 && udp_flows.len() * 4 < udp_flows.capacity() {
+                    udp_flows.shrink_to_fit();
+                }
+                if dns_lanes.capacity() > 64 && dns_lanes.len() * 4 < dns_lanes.capacity() {
+                    dns_lanes.shrink_to_fit();
+                }
             }
         }
 
@@ -535,7 +637,7 @@ async fn run_netstack_loop(
                 }
                 let mut chunk = Vec::new();
                 let res = sock.recv(|data| {
-                    let take = data.len().min(16 * 1024);
+                    let take = data.len().min(tcp_chunk_size);
                     chunk.extend_from_slice(&data[..take]);
                     (take, ())
                 });
@@ -545,6 +647,7 @@ async fn run_netstack_loop(
                 global_telemetry()
                     .bytes_client_to_target
                     .fetch_add(chunk.len() as i64, Ordering::Relaxed);
+                flow.last_active = Instant::now();
                 if tx.try_send(chunk).is_err() {
                     flow.aborted = true;
                     flow.to_upstream = None;
@@ -586,6 +689,7 @@ async fn run_netstack_loop(
                         global_telemetry()
                             .bytes_target_to_client
                             .fetch_add(n as i64, Ordering::Relaxed);
+                        flow.last_active = Instant::now();
                     }
                     Err(_) => break,
                 }
@@ -673,6 +777,9 @@ struct InboundFlowConfig<'a> {
     shutdown_rx: &'a watch::Receiver<bool>,
     tcp_rx_size: usize,
     tcp_tx_size: usize,
+    up_chan_cap: usize,
+    down_chan_cap: usize,
+    tcp_chunk_size: usize,
     udp_idle_timeout: Duration,
     drop_quic: bool,
     debug_log: bool,
@@ -739,9 +846,10 @@ fn handle_inbound_packet(
                 }
                 opened_new_syn = true;
                 let handle = sockets.add(sock);
-                let (to_up_tx, mut to_up_rx) = mpsc::channel::<Vec<u8>>(UPSTREAM_CHAN_CAP);
-                let (from_up_tx, from_up_rx) = mpsc::channel::<Vec<u8>>(DOWNSTREAM_CHAN_CAP);
+                let (to_up_tx, mut to_up_rx) = mpsc::channel::<Vec<u8>>(cfg.up_chan_cap);
+                let (from_up_tx, from_up_rx) = mpsc::channel::<Vec<u8>>(cfg.down_chan_cap);
                 let (abort_tx, mut abort_rx) = watch::channel(false);
+                let now = Instant::now();
                 tcp_flows.insert(
                     key,
                     TcpFlowState {
@@ -754,6 +862,8 @@ fn handle_inbound_packet(
                         upstream_eof: false,
                         local_eof_sent: false,
                         aborted: false,
+                        created_at: now,
+                        last_active: now,
                     },
                 );
                 global_telemetry()
@@ -770,6 +880,7 @@ fn handle_inbound_packet(
                 let dialer = Arc::clone(dialer);
                 let ev_tx = ev_tx.clone();
                 let tcp_wake = Arc::clone(tcp_wake);
+                let read_chunk_size = cfg.tcp_chunk_size;
                 tokio::spawn(async move {
                     let dial_started = Instant::now();
                     let stream = tokio::select! {
@@ -800,7 +911,7 @@ fn handle_inbound_packet(
                     let ev_tx_rd = ev_tx.clone();
                     let wake_rd = Arc::clone(&tcp_wake);
                     let mut read_task = tokio::spawn(async move {
-                        let mut buf = vec![0u8; 16 * 1024];
+                        let mut buf = vec![0u8; read_chunk_size];
                         loop {
                             match rd.read(&mut buf).await {
                                 Ok(0) => {

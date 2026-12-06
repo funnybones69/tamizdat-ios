@@ -34,6 +34,9 @@ const DEGRADED_MARKERS: &[&str] = &[
 /// messages containing generic words like "error" or "failed".
 pub fn classify_connection_log(line: &str) -> ConnectionLogSignal {
     let lower = line.to_ascii_lowercase();
+    if lower.contains("0 dials retried after transient transport failure") {
+        return ConnectionLogSignal::Neutral;
+    }
     if DEGRADED_MARKERS.iter().any(|m| lower.contains(m)) {
         ConnectionLogSignal::Degraded
     } else {
@@ -44,7 +47,9 @@ pub fn classify_connection_log(line: &str) -> ConnectionLogSignal {
 /// Detect when a child TUN engine has actually installed routes and is ready.
 pub fn on_ready_hit(line: &str) -> bool {
     let lower = line.to_ascii_lowercase();
-    lower.contains("auto-routing configured")
+    lower.contains("auto-route: default")
+        || lower.contains("auto-route: selective")
+        || lower.contains("auto-routing configured")
         || lower.contains("routes installed")
         || lower.contains("default route installed")
 }

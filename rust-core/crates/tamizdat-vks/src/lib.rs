@@ -70,8 +70,8 @@ impl VksConfig {
         match self.transport_name().as_str() {
             "vp8channel" => {
                 let mut opts = vp8channel::Options {
-                    fps: 90,
-                    batch_size: 64,
+                    fps: vp8channel::DEFAULT_FPS,
+                    batch_size: vp8channel::DEFAULT_BATCH_SIZE,
                     auto_confirm_targeted: false,
                 };
                 if let Some(fps) = env_u32("VKS_VP8_FPS") {

@@ -289,11 +289,16 @@ pub fn build_ingress_policy(
                 loaded.priority
             ));
         }
+        let max_prefixes = std::env::var("TAMIZDAT_LOCALTUN_MAX_PREFIXES")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(MAX_STATIC_PREFIXES_PER_RULE);
         let prefix_count = rule.ipv4.len() + rule.ipv6.len();
-        if prefix_count > MAX_STATIC_PREFIXES_PER_RULE {
+        if prefix_count > max_prefixes {
             return Err(format!(
                 "local rule priority {} has {} static prefixes (safe limit {}); use geosite/ChinaDNS",
-                loaded.priority, prefix_count, MAX_STATIC_PREFIXES_PER_RULE
+                loaded.priority, prefix_count, max_prefixes
             ));
         }
 
@@ -420,15 +425,31 @@ fn append_geo_domains(
 }
 
 pub fn ingress_domain(raw: &str) -> Result<String, String> {
-    let mut raw = raw.trim();
+    let raw = raw.trim();
     if let Some((left, right)) = raw.split_once(':') {
-        match left.trim().to_ascii_lowercase().as_str() {
-            "domain" | "full" => raw = right,
-            "regexp" | "regex" | "keyword" => {
-                return Err(format!(
-                    "{} match cannot be represented by ChinaDNS",
-                    left.trim()
-                ));
+        let kind = left.trim().to_ascii_lowercase();
+        let right = right.trim();
+        match kind.as_str() {
+            "domain" | "full" => {
+                let value = normalize_ingress_domain(right);
+                if value.is_empty() {
+                    return Err("invalid domain suffix".to_string());
+                }
+                return Ok(value);
+            }
+            "keyword" => {
+                let val = right.to_ascii_lowercase();
+                if val.is_empty() {
+                    return Err("empty keyword match".to_string());
+                }
+                return Ok(format!("keyword:{val}"));
+            }
+            "regexp" | "regex" => {
+                if right.is_empty() {
+                    return Err("empty regexp match".to_string());
+                }
+                regex::Regex::new(right).map_err(|e| format!("invalid regexp {right:?}: {e}"))?;
+                return Ok(format!("regexp:{right}"));
             }
             _ => {}
         }

@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use tamizdat_vks::beacon_dns::{
     build_a_query, build_txt_query, build_txt_response, clear_login_required_provider,
-    decode_answer_spec, decode_qname, login_required_providers, parse_txt_answer_all,
-    run_beacon_dns, send_wake, send_wake_provider,
+    decode_answer_spec, decode_qname, login_required_providers, normalize_bind_addr,
+    parse_txt_answer_all, run_beacon_dns, send_wake, send_wake_provider,
 };
 use tamizdat_vks::credstore::CredStore;
 use tamizdat_vks::roomfactory::RoomCreateError;
@@ -20,6 +20,14 @@ use tokio::sync::watch;
 
 const TEST_SHORT_ID: &str = "0011223344556677";
 const OTHER_SHORT_ID: &str = "ffeeddccbbaa9988";
+
+#[test]
+fn beacon_bind_addr_normalizes_go_shorthand() {
+    assert_eq!(normalize_bind_addr(":53"), "0.0.0.0:53");
+    assert_eq!(normalize_bind_addr(" :5353 "), "0.0.0.0:5353");
+    assert_eq!(normalize_bind_addr("127.0.0.1:53"), "127.0.0.1:53");
+    assert_eq!(normalize_bind_addr("[::]:53"), "[::]:53");
+}
 
 #[test]
 fn beacon_qname_roundtrip() {

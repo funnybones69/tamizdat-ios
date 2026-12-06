@@ -4,6 +4,8 @@
 //! 1:1 port of Go `internal/localtun/fakeip_match.go` and
 //! `selectiveRouteController.fakeDomainMatcher`.
 
+use std::collections::HashSet;
+
 use regex::Regex;
 
 use super::policy::IngressPolicy;
@@ -108,4 +110,128 @@ impl PolicyDomainMatcher {
 
 pub fn domain_matcher_for_policy(policy: &IngressPolicy) -> PolicyDomainMatcher {
     PolicyDomainMatcher::from_policy(policy)
+}
+
+#[derive(Debug, Clone)]
+struct RealRuleMatcher {
+    rule_index: usize,
+    constrained: bool,
+    full: HashSet<String>,
+    domains: HashSet<String>,
+    keywords: Vec<String>,
+    regexps: Vec<Regex>,
+}
+
+impl RealRuleMatcher {
+    fn matches(&self, domain: &str) -> bool {
+        if self.full.contains(domain) {
+            return true;
+        }
+        if !self.domains.is_empty() {
+            let mut rest = domain;
+            loop {
+                if self.domains.contains(rest) {
+                    return true;
+                }
+                match rest.split_once('.') {
+                    Some((_, suffix)) if !suffix.is_empty() => rest = suffix,
+                    _ => break,
+                }
+            }
+        }
+        if self.keywords.iter().any(|k| domain.contains(k.as_str())) {
+            return true;
+        }
+        if self.regexps.iter().any(|re| re.is_match(domain)) {
+            return true;
+        }
+        false
+    }
+}
+
+/// Ordered per-rule O(1)-suffix domain classifier for the real-IP DNS plane.
+/// Constrained rules (with `source`/`network`/`port`) accumulate and keep
+/// evaluating lower-priority rules so both per-client overrides (e.g. Mark PC
+/// YouTube allow) and catch-all rules (LAN YouTube block) receive the IPs.
+#[derive(Debug, Clone, Default)]
+pub struct RealIpDomainClassifier {
+    rules: Vec<RealRuleMatcher>,
+}
+
+impl RealIpDomainClassifier {
+    pub fn from_policy(policy: &IngressPolicy) -> Self {
+        let mut rules = Vec::new();
+        for rule in &policy.rules {
+            if rule.domains.is_empty() {
+                continue;
+            }
+            let mut full = HashSet::new();
+            let mut domains = HashSet::new();
+            let mut keywords = Vec::new();
+            let mut regexps = Vec::new();
+            for raw in &rule.domains {
+                let d = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+                if d.is_empty() {
+                    continue;
+                }
+                if let Some((kind, val)) = d.split_once(':') {
+                    let val = val.trim().trim_end_matches('.');
+                    if val.is_empty() {
+                        continue;
+                    }
+                    match kind {
+                        "full" => {
+                            full.insert(val.to_string());
+                        }
+                        "domain" => {
+                            domains.insert(val.to_string());
+                        }
+                        "keyword" => keywords.push(val.to_string()),
+                        "regexp" | "regex" => {
+                            if let Ok(re) = Regex::new(val) {
+                                regexps.push(re);
+                            }
+                        }
+                        _ => {}
+                    }
+                } else {
+                    domains.insert(d);
+                }
+            }
+            let constrained = !rule.source4.is_empty()
+                || !rule.source6.is_empty()
+                || !rule.network.is_empty()
+                || !rule.ports.is_empty();
+            rules.push(RealRuleMatcher {
+                rule_index: rule.index,
+                constrained,
+                full,
+                domains,
+                keywords,
+                regexps,
+            });
+        }
+        Self { rules }
+    }
+
+    pub fn match_rule_indices(&self, domain: &str) -> Vec<usize> {
+        let domain = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+        if domain.is_empty() {
+            return Vec::new();
+        }
+        let mut hits = Vec::new();
+        for rule in &self.rules {
+            if rule.matches(&domain) {
+                hits.push(rule.rule_index);
+                if !rule.constrained {
+                    break;
+                }
+            }
+        }
+        hits
+    }
+
+    pub fn rule_count(&self) -> usize {
+        self.rules.len()
+    }
 }

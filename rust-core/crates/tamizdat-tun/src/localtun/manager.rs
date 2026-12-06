@@ -16,7 +16,7 @@ use serde_json::{json, Map, Value};
 use tamizdat_core::traits::{RoutingResolver, TrafficAccounting};
 use tamizdat_fakeip::{FakeIpError, Table as FakeIpTable};
 
-use super::client::{LocalTunClient, OutboundResolver, TagPlan};
+use super::client::{ExternalDnsDirectResolver, LocalTunClient, OutboundResolver, TagPlan};
 use super::dns_forwarder::default_dns_upstreams;
 use super::policy::{
     build_ingress_policy, distinct_tunnel_tags, enforce_china_dns_group_limit,
@@ -24,6 +24,7 @@ use super::policy::{
 };
 use super::selective::{CommandRunner, SelectiveRouteController, SystemCommandRunner};
 use crate::tunengine::options::{Options as TunOptions, RequestProxyClient};
+use crate::tunengine::{Engine as TunEngine, Session as TunSession};
 
 pub const DEFAULT_TUN_NAME: &str = "taml0";
 pub const DEFAULT_TUN_ADDRESS: &str = "198.18.0.1/24";
@@ -47,7 +48,7 @@ pub fn set_local_tun_expvar_json(status: Value) {
     *live_status_cell().write() = status;
 }
 
-fn is_safe_interface_name(name: &str) -> bool {
+pub(crate) fn is_safe_interface_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 15
         && name
@@ -509,6 +510,7 @@ struct ActiveGeneration {
     fingerprint: String,
     routes: Arc<SelectiveRouteController>,
     client: Arc<LocalTunClient>,
+    engine: Option<(TunEngine, TunSession)>,
 }
 
 /// Manages the host-wide router local TUN plane (at most one enabled local user).
@@ -517,6 +519,7 @@ pub struct LocalTunManager {
     routing: Option<Arc<dyn RoutingResolver>>,
     accounting: Option<Arc<dyn TrafficAccounting>>,
     runner: Arc<dyn CommandRunner>,
+    manage_host: bool,
     debug: bool,
     generation: AtomicU64,
     active: Mutex<Option<ActiveGeneration>>,
@@ -529,13 +532,16 @@ impl LocalTunManager {
         accounting: Option<Arc<dyn TrafficAccounting>>,
         debug: bool,
     ) -> Self {
-        Self::with_runner(
+        Self {
             registry,
             routing,
             accounting,
-            Arc::new(SystemCommandRunner),
+            runner: Arc::new(SystemCommandRunner),
+            manage_host: true,
             debug,
-        )
+            generation: AtomicU64::new(0),
+            active: Mutex::new(None),
+        }
     }
 
     pub fn with_runner(
@@ -550,6 +556,7 @@ impl LocalTunManager {
             routing,
             accounting,
             runner,
+            manage_host: false,
             debug,
             generation: AtomicU64::new(0),
             active: Mutex::new(None),
@@ -599,8 +606,13 @@ impl LocalTunManager {
         // Tear down prior generation cleanly before starting the next.
         let prev = self.active.lock().take();
         if let Some(old) = prev {
+            let cleanup_res = old.routes.cleanup().await;
             let _ = old.client.close().await;
-            old.routes.cleanup().await?;
+            if let Some((engine, session)) = old.engine {
+                let _ = session.stop().await;
+                engine.close();
+            }
+            cleanup_res?;
         }
 
         let gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
@@ -637,28 +649,6 @@ impl LocalTunManager {
             None
         };
 
-        let routes = Arc::new(SelectiveRouteController::new(
-            cfg.clone(),
-            Arc::clone(&self.runner),
-        ));
-        if self.debug {
-            tracing::debug!(user = %cfg.user_name, tun = %cfg.tun_name, "setting up local TUN routes");
-        }
-        if let Err(err) = routes.setup().await {
-            self.publish(
-                gen,
-                build_status_json(
-                    &cfg,
-                    "error",
-                    &err,
-                    started_at,
-                    fake_plane_state.as_deref(),
-                    false,
-                ),
-            );
-            return Err(err);
-        }
-
         let tags = distinct_tunnel_tags(cfg.policy.as_deref(), &cfg.user_name)?;
         let plan = tag_plan_for_config(&cfg, &tags);
         let client = Arc::new(LocalTunClient::new(
@@ -672,8 +662,80 @@ impl LocalTunManager {
         ));
         if cfg.fake_ip {
             client.set_fake_ip_table(cfg.fake_table.clone());
+            client.set_direct_udp_resolver(Arc::new(ExternalDnsDirectResolver::new(
+                cfg.dns_fallback_servers.clone(),
+                cfg.fake_ip_range,
+            )));
         }
         client.update_tag_plan(plan);
+
+        let engine_pair = if self.manage_host {
+            let opts = engine_options_for_config(&cfg, self.debug);
+            let engine = TunEngine::new(&opts).map_err(|e| {
+                let err = format!("init local TUN engine: {e}");
+                self.publish(
+                    gen,
+                    build_status_json(
+                        &cfg,
+                        "error",
+                        &err,
+                        started_at,
+                        fake_plane_state.as_deref(),
+                        false,
+                    ),
+                );
+                err
+            })?;
+            let session = engine
+                .start(&opts, Arc::clone(&client) as Arc<dyn RequestProxyClient>)
+                .map_err(|e| {
+                    engine.close();
+                    let err = format!("start local TUN engine: {e}");
+                    self.publish(
+                        gen,
+                        build_status_json(
+                            &cfg,
+                            "error",
+                            &err,
+                            started_at,
+                            fake_plane_state.as_deref(),
+                            false,
+                        ),
+                    );
+                    err
+                })?;
+            Some((engine, session))
+        } else {
+            None
+        };
+
+        let routes = Arc::new(SelectiveRouteController::new_with_host_dns(
+            cfg.clone(),
+            Arc::clone(&self.runner),
+            self.manage_host,
+        ));
+        if self.debug {
+            tracing::debug!(user = %cfg.user_name, tun = %cfg.tun_name, "setting up local TUN routes");
+        }
+        if let Err(err) = routes.setup().await {
+            let _ = client.close().await;
+            if let Some((engine, session)) = engine_pair {
+                let _ = session.stop().await;
+                engine.close();
+            }
+            self.publish(
+                gen,
+                build_status_json(
+                    &cfg,
+                    "error",
+                    &err,
+                    started_at,
+                    fake_plane_state.as_deref(),
+                    false,
+                ),
+            );
+            return Err(err);
+        }
 
         self.publish(
             gen,
@@ -692,6 +754,7 @@ impl LocalTunManager {
             fingerprint: new_fp,
             routes,
             client,
+            engine: engine_pair,
         });
         Ok(())
     }
@@ -750,8 +813,13 @@ impl LocalTunManager {
         self.generation.fetch_add(1, Ordering::SeqCst);
         let prev = self.active.lock().take();
         if let Some(old) = prev {
+            let cleanup_res = old.routes.cleanup().await;
             let _ = old.client.close().await;
-            old.routes.cleanup().await?;
+            if let Some((engine, session)) = old.engine {
+                let _ = session.stop().await;
+                engine.close();
+            }
+            cleanup_res?;
         }
         set_local_tun_expvar_json(json!({ "state": "disabled" }));
         Ok(())

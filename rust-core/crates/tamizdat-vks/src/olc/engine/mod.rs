@@ -74,7 +74,23 @@ pub trait EngineSession: Send + Sync {
             "video track unsupported",
         ))
     }
+    /// Atomically advances the RTP clock by `advance` (if non-zero) and writes `data` with
+    /// `Duration::ZERO`. Engines with an async TX queue should override this to enqueue both
+    /// as a single item so backpressure never splits a clock advance from its payload.
+    fn write_video_sample_paced(
+        &self,
+        mime: &str,
+        data: &[u8],
+        advance: Duration,
+    ) -> io::Result<()> {
+        if !advance.is_zero() {
+            self.write_video_sample(mime, &[], advance)?;
+        }
+        self.write_video_sample(mime, data, Duration::ZERO)
+    }
     fn set_video_sample_handler(&self, _cb: VideoSampleCallback) {}
+    /// Optional hook invoked when the remote peer/SFU requests a video keyframe (RTCP PLI/FIR).
+    fn set_pli_callback(&self, _cb: Arc<dyn Fn() + Send + Sync>) {}
 
     // Optional peer-addressed data / datagram / identity hooks
     fn supports_peer_routing(&self) -> bool {
@@ -131,6 +147,7 @@ pub fn normalise_ice_servers(servers: Vec<RTCIceServer>) -> Vec<RTCIceServer> {
 pub type ReconnectCallback = Arc<dyn Fn() + Send + Sync>;
 pub type ShouldReconnectCallback = Arc<dyn Fn() -> bool + Send + Sync>;
 pub type EndedCallback = Arc<dyn Fn(String) + Send + Sync>;
+pub type PliCallback = Arc<dyn Fn() + Send + Sync>;
 
 /// Shared callback slots embedded by engine implementations to cut boilerplate.
 #[derive(Default)]
@@ -139,9 +156,16 @@ pub struct SessionCallbacks {
     pub should_reconnect: RwLock<Option<ShouldReconnectCallback>>,
     pub ended_cb: RwLock<Option<EndedCallback>>,
     pub video_handler: RwLock<Option<VideoSampleCallback>>,
+    pub pli_cb: RwLock<Option<PliCallback>>,
 }
 
 impl SessionCallbacks {
+    pub fn fire_pli(&self) {
+        if let Some(cb) = self.pli_cb.read().clone() {
+            cb();
+        }
+    }
+
     pub fn fire_ended(&self, reason: impl Into<String>) {
         if let Some(cb) = self.ended_cb.read().clone() {
             cb(reason.into());

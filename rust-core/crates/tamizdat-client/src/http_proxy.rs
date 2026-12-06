@@ -12,7 +12,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
 use tracing::debug;
 
-use crate::socks5::constant_time_str_eq;
+use crate::socks5::{constant_time_str_eq, proxy_copy_buf_size};
 
 const HEADER_LIMIT: usize = 64 * 1024;
 const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
@@ -118,7 +118,10 @@ pub async fn handle_http_proxy_conn(
         if !trailing.is_empty() {
             tunnel.write_all(trailing).await?;
         }
-        let _ = tokio::io::copy_bidirectional(&mut client, &mut tunnel).await;
+        let buf_size = proxy_copy_buf_size();
+        let _ =
+            tokio::io::copy_bidirectional_with_sizes(&mut client, &mut tunnel, buf_size, buf_size)
+                .await;
         return Ok(());
     }
 
@@ -151,7 +154,9 @@ pub async fn handle_http_proxy_conn(
     if !trailing.is_empty() {
         tunnel.write_all(trailing).await?;
     }
-    let _ = tokio::io::copy_bidirectional(&mut client, &mut tunnel).await;
+    let buf_size = proxy_copy_buf_size();
+    let _ = tokio::io::copy_bidirectional_with_sizes(&mut client, &mut tunnel, buf_size, buf_size)
+        .await;
     Ok(())
 }
 

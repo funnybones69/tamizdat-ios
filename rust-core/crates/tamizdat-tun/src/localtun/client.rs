@@ -90,6 +90,202 @@ impl DirectUdpResolver for SystemDirectUdpResolver {
     }
 }
 
+/// External UDP DNS resolver bypassing the router's local `dnsmasq` / fake-IP
+/// responder (1:1 parity with Go `fakeDirectUDPResolver` / `DirectDialer`).
+pub struct ExternalDnsDirectResolver {
+    servers: Vec<String>,
+    fake_range: Option<Ipv4Net>,
+}
+
+impl ExternalDnsDirectResolver {
+    pub fn new(servers: Vec<String>, fake_range: Option<Ipv4Net>) -> Self {
+        let mut normalized = Vec::new();
+        for s in servers {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let addr = if trimmed.contains(':') {
+                trimmed.to_string()
+            } else {
+                format!("{trimmed}:53")
+            };
+            if !normalized.contains(&addr) {
+                normalized.push(addr);
+            }
+        }
+        if normalized.is_empty() {
+            normalized.push("1.1.1.1:53".to_string());
+            normalized.push("8.8.8.8:53".to_string());
+            normalized.push("77.88.8.8:53".to_string());
+        }
+        Self {
+            servers: normalized,
+            fake_range,
+        }
+    }
+
+    fn is_fake_ip(&self, ip: Ipv4Addr) -> bool {
+        if let Some(range) = self.fake_range {
+            if range.contains(&ip) {
+                return true;
+            }
+        }
+        // RFC 2544 benchmark pool 198.18.0.0/15 is never a real public destination.
+        ip.octets()[0] == 198 && (ip.octets()[1] & 0xfe) == 18
+    }
+}
+
+fn build_dns_a_query(domain: &str, txid: u16) -> io::Result<Vec<u8>> {
+    let mut pkt = Vec::with_capacity(64);
+    pkt.extend_from_slice(&txid.to_be_bytes());
+    pkt.extend_from_slice(&[0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+    for label in domain.trim().trim_end_matches('.').split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid DNS label in {domain:?}"),
+            ));
+        }
+        pkt.push(label.len() as u8);
+        pkt.extend_from_slice(label.as_bytes());
+    }
+    pkt.push(0);
+    pkt.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]); // QTYPE=A, QCLASS=IN
+    Ok(pkt)
+}
+
+fn skip_dns_name(buf: &[u8], mut off: usize) -> Option<usize> {
+    let mut jumps = 0u8;
+    while off < buf.len() {
+        let b = buf[off];
+        if b == 0 {
+            return Some(off + 1);
+        }
+        if (b & 0xc0) == 0xc0 {
+            if off + 1 >= buf.len() {
+                return None;
+            }
+            return Some(off + 2);
+        }
+        off += 1 + (b as usize);
+        jumps = jumps.saturating_add(1);
+        if jumps > 128 {
+            return None;
+        }
+    }
+    None
+}
+
+fn parse_dns_a_records(buf: &[u8], expected_txid: u16) -> Vec<Ipv4Addr> {
+    if buf.len() < 12 {
+        return Vec::new();
+    }
+    if u16::from_be_bytes([buf[0], buf[1]]) != expected_txid {
+        return Vec::new();
+    }
+    let flags = u16::from_be_bytes([buf[2], buf[3]]);
+    if (flags & 0x8000) == 0 || (flags & 0x000f) != 0 {
+        return Vec::new();
+    }
+    let qdcount = u16::from_be_bytes([buf[4], buf[5]]) as usize;
+    let ancount = u16::from_be_bytes([buf[6], buf[7]]) as usize;
+    let mut off = 12usize;
+    for _ in 0..qdcount {
+        let Some(next) = skip_dns_name(buf, off) else {
+            return Vec::new();
+        };
+        if next + 4 > buf.len() {
+            return Vec::new();
+        }
+        off = next + 4;
+    }
+    let mut out = Vec::new();
+    for _ in 0..ancount {
+        let Some(next) = skip_dns_name(buf, off) else {
+            break;
+        };
+        if next + 10 > buf.len() {
+            break;
+        }
+        let rtype = u16::from_be_bytes([buf[next], buf[next + 1]]);
+        let rclass = u16::from_be_bytes([buf[next + 2], buf[next + 3]]);
+        let rdlen = u16::from_be_bytes([buf[next + 8], buf[next + 9]]) as usize;
+        let rdata_start = next + 10;
+        let rdata_end = rdata_start + rdlen;
+        if rdata_end > buf.len() {
+            break;
+        }
+        if rtype == 1 && rclass == 1 && rdlen == 4 {
+            out.push(Ipv4Addr::new(
+                buf[rdata_start],
+                buf[rdata_start + 1],
+                buf[rdata_start + 2],
+                buf[rdata_start + 3],
+            ));
+        }
+        off = rdata_end;
+    }
+    out
+}
+
+#[async_trait]
+impl DirectUdpResolver for ExternalDnsDirectResolver {
+    async fn lookup_ipv4(&self, domain: &str) -> io::Result<Ipv4Addr> {
+        if let Ok(ip) = domain.parse::<Ipv4Addr>() {
+            if !self.is_fake_ip(ip) {
+                return Ok(ip);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                format!("refusing fake-IP literal {ip} for direct resolution"),
+            ));
+        }
+        let txid = (std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .subsec_nanos() as u16)
+            ^ 0x5a3c;
+        let query = build_dns_a_query(domain, txid)?;
+        let mut last_err = io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("no external A records for {domain:?}"),
+        );
+        for server in &self.servers {
+            let Ok(sock) = tokio::net::UdpSocket::bind("0.0.0.0:0").await else {
+                continue;
+            };
+            if let Err(e) = sock.connect(server.as_str()).await {
+                last_err = e;
+                continue;
+            }
+            if let Err(e) = sock.send(&query).await {
+                last_err = e;
+                continue;
+            }
+            let mut buf = [0u8; 1500];
+            match tokio::time::timeout(std::time::Duration::from_secs(2), sock.recv(&mut buf)).await
+            {
+                Ok(Ok(n)) => {
+                    for ip in parse_dns_a_records(&buf[..n], txid) {
+                        if !self.is_fake_ip(ip) {
+                            return Ok(ip);
+                        }
+                    }
+                }
+                Ok(Err(e)) => last_err = e,
+                Err(_) => {
+                    last_err = io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("external DNS {server} timed out for {domain:?}"),
+                    );
+                }
+            }
+        }
+        Err(last_err)
+    }
+}
+
 /// Router local-TUN client bridging `tunengine` flows to outbounds, routing
 /// rules, fake-IP recovery, and byte accounting.
 pub struct LocalTunClient {
@@ -262,7 +458,18 @@ impl RequestProxyClient for LocalTunClient {
         }
 
         let (dialer, resolved_tag) = self.registry.resolve_exact(&tag_pick)?;
-        let upstream = dialer.dial_tcp(&request.address()).await?;
+        let dial_addr = if !restored_domain.is_empty() && tag_pick == "direct" {
+            let resolver = self.direct_udp_resolver.read().clone();
+            let real_ip = resolver.lookup_ipv4(&restored_domain).await.map_err(|e| {
+                io::Error::other(format!(
+                    "local TUN: direct TCP for recovered domain {restored_domain:?}: {e}"
+                ))
+            })?;
+            format!("{real_ip}:{}", request.target_port)
+        } else {
+            request.address()
+        };
+        let upstream = dialer.dial_tcp(&dial_addr).await?;
         Ok(Box::new(MeteredTcpStream {
             inner: upstream,
             accounting: self.accounting.clone(),

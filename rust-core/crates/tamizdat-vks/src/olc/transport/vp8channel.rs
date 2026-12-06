@@ -11,7 +11,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -43,10 +43,61 @@ pub const EPOCH_HDR_LEN: usize = 36;
 pub const CONTROL_EPOCH_FLAG: u32 = 0x8000_0000;
 pub const VP8_CLOCK_RATE: u64 = 90_000;
 pub const KCP_MTU: usize = 1000;
-pub const DEFAULT_FPS: u32 = 90;
+pub const DEFAULT_FPS: u32 = 240;
 pub const DEFAULT_BATCH_SIZE: usize = 64;
 pub const DEFAULT_MAX_PAYLOAD_SIZE: usize = 60 * 1024;
-pub const MAX_SAMPLE_BYTES: usize = 4_600;
+/// Caps one published VP8 interframe sample at 11_500 B (~10 RTP packets, 11 KCP segments at
+/// `KCP_MTU = 1000`: 40 + 11 * 1006 = 11_106 B <= 11_500 B). Live Telemost Goolom SFU
+/// measurements confirmed 100% delivery / 0 gaps up to 12_000 B (11 RTP packets), and existing
+/// Rust/iOS (`MAX_ASSEMBLED_FRAME_SIZE = 64 KiB`) and Go (`240 KiB`) peers accept it directly.
+pub const MAX_SAMPLE_BYTES: usize = 11_500;
+/// Stalled-no-RX fallback interval before injecting an active-stream recovery keyframe.
+const STALL_NO_RX_MS: u64 = 15_000;
+/// Minimum interval between on-demand RTCP PLI / stall recovery keyframes so SFU resync
+/// stalls (~250ms per keyframe) never cascade.
+const KEYFRAME_MIN_COOLDOWN_MS: u64 = 500;
+/// Active-stream fallback keyframe cadence when remote RX has been silent for `STALL_NO_RX_MS`.
+const STALL_RECOVERY_KEY_MS: u64 = 5_000;
+/// Idle bare-keyframe cadence while waiting for first remote peer RX (cold track attach).
+const COLD_IDLE_KEY_MS: u64 = 500;
+/// Idle bare-keyframe cadence once peer is active (exceeds Yandex Goolom SFU's 5s post-burst
+/// BWE padding window so a 36B keepalive never replaces the 1142B padded tail flush early).
+const WARM_IDLE_KEY_MS: u64 = 6_000;
+/// Padded trailing interframe flush size: `[36B 0x31 hdr] + "OLKB" + 0x0000 + 1100 zero bytes`
+/// = 1,142 B (~1 full RTP packet). Keeps Goolom SFU's byte-budget post-burst replay padding at
+/// ~1,200 pps instead of ~25,000 pps (20x lower UDP PPS) while both current Rust and legacy
+/// iOS 0.4.444 / Go `splitBatchedKCP` ignore `OLKB` + `size == 0` with zero KCP input.
+pub const PADDED_TAIL_FLUSH_LEN: usize = EPOCH_HDR_LEN + 4 + 2 + 1_100;
+/// Only shrink KCP `snd_wnd` to `KCP_PACED_SND_WND` (512) for low-bitrate explicit pacing;
+/// high-throughput rate caps (`>= 1.5 MB/s`, e.g. `VKS_RATE_LIMIT_BPS=2000000`) keep full
+/// `KCP_SND_WND` (1024) so higher-BDP paths saturate 10+ Mbps cleanly.
+const PACED_SND_WND_RATE_THRESHOLD_BPS: usize = 1_500_000;
+/// Max samples emitted in a single wakeup tick to absorb OS timer jitter (Windows ~10-15ms quanta
+/// and shared 1-vCPU Linux scheduling jitter) without creating large UDP bursts.
+const MAX_CATCHUP_SAMPLES_PER_TICK: usize = 2;
+
+fn env_usize(name: &str) -> Option<usize> {
+    std::env::var(name).ok()?.trim().parse().ok()
+}
+
+fn env_u64(name: &str) -> Option<u64> {
+    std::env::var(name).ok()?.trim().parse().ok()
+}
+
+fn resolved_sample_cap() -> usize {
+    match env_usize("VKS_VP8_SAMPLE") {
+        Some(n) if n > 0 => n.clamp(1_150, DEFAULT_MAX_PAYLOAD_SIZE),
+        _ => MAX_SAMPLE_BYTES,
+    }
+}
+
+/// Optional mid-stream forced keyframe period (`VKS_VP8_KEYMS`).
+/// Defaults to `0` (disabled during active healthy flow) because Yandex Goolom SFU drops
+/// ~250ms of frames after each mid-stream bare keyframe; keyframes are sent on startup,
+/// idle >= 500ms, incoming RTCP PLI/FIR, or prolonged RX stall (>= 15s).
+fn resolved_key_ms() -> u64 {
+    env_u64("VKS_VP8_KEYMS").unwrap_or(0)
+}
 
 pub const KCP_BATCH_MAGIC: [u8; 4] = *b"OLKB";
 pub const DATAGRAM_MAGIC: [u8; 4] = *b"OLUD";
@@ -151,6 +202,24 @@ pub fn mark_interframe_if_data(sample: &mut [u8]) {
     }
 }
 
+/// Builds a 1,142-byte (~1 full RTP packet) trailing VP8 interframe flush:
+/// `[36B 0x31 epoch hdr] + "OLKB" + 0x0000 + 1100 zero bytes`.
+///
+/// - Pushes the immediately preceding real frame out of Yandex Goolom SFU's 1-frame pipeline.
+/// - Because Goolom SFU replays the most recent RTP packet to satisfy its 5s post-burst BWE
+///   byte budget, a 1,142 B packet cuts replay PPS by ~20x compared to a 36 B bare frame.
+/// - 100% compatible with current Rust, deployed iOS 0.4.444, and Go `vp8channel/wire.go`:
+///   `split_batched_kcp` sees `OLKB`, reads `size == 0`, and returns immediately with 0 KCP input.
+pub fn build_padded_tail_flush(token: u32, src: u32) -> Vec<u8> {
+    let mut out = vec![0u8; PADDED_TAIL_FLUSH_LEN];
+    let hdr = build_epoch_header(token, src, 0);
+    out[..EPOCH_HDR_LEN].copy_from_slice(&hdr);
+    out[0] |= 0x01; // VP8 interframe (0x31)
+    out[EPOCH_HDR_LEN..EPOCH_HDR_LEN + 4].copy_from_slice(&KCP_BATCH_MAGIC);
+    // out[EPOCH_HDR_LEN + 4..EPOCH_HDR_LEN + 6] = [0x00, 0x00] (size == 0 -> immediate no-op return)
+    out
+}
+
 pub fn random_epoch() -> u32 {
     let mut b = [0u8; 4];
     rand::thread_rng().fill_bytes(&mut b);
@@ -230,7 +299,13 @@ pub struct Vp8Transport {
     auto_confirm_targeted: bool,
     fps: u32,
     batch_size: usize,
+    sample_cap: usize,
+    key_ms: u64,
     snd_wnd: u16,
+    trace_samples: bool,
+    created_at: Instant,
+    last_rx_ms: AtomicU64,
+    pli_requested: AtomicBool,
 
     on_peer_data: Option<PeerDataCallback>,
     on_control_data: RwLock<Option<DataCallback>>,
@@ -259,12 +334,20 @@ pub async fn new_transport(cfg: TransportConfig) -> anyhow::Result<Arc<dyn Trans
         TransportOptions::Vp8(o) => o.clone(),
         _ => Options::default(),
     };
-    let fps = normalize_fps(opts.fps, DEFAULT_FPS);
+    let fps = normalize_fps(
+        env_usize("VKS_VP8_FPS")
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(opts.fps),
+        DEFAULT_FPS,
+    );
     let batch_size = if opts.batch_size == 0 {
         DEFAULT_BATCH_SIZE
     } else {
         opts.batch_size
     };
+    let sample_cap = resolved_sample_cap();
+    let key_ms = resolved_key_ms();
 
     // Pass None for OnData/OnPeerData to the engine when using video track,
     // so media-plane transports don't confuse unused datachannel close events.
@@ -273,8 +356,8 @@ pub async fn new_transport(cfg: TransportConfig) -> anyhow::Result<Arc<dyn Trans
     engine_cfg.on_peer_data = None;
     let session = engine_cfg.open_engine().await?;
 
-    let rate_limit = session.publish_rate_limit();
-    let snd_wnd = if rate_limit > 0 {
+    let rate_limit = env_usize("VKS_RATE_LIMIT_BPS").unwrap_or_else(|| session.publish_rate_limit());
+    let snd_wnd = if rate_limit > 0 && rate_limit < PACED_SND_WND_RATE_THRESHOLD_BPS {
         KCP_PACED_SND_WND
     } else {
         KCP_SND_WND
@@ -283,9 +366,9 @@ pub async fn new_transport(cfg: TransportConfig) -> anyhow::Result<Arc<dyn Trans
     let local_epoch = random_epoch();
     let server_mode = cfg.on_peer_data.is_some();
 
-    let (data_out_tx, data_out_rx) = mpsc::channel::<Vec<u8>>(4096);
-    let (ctrl_out_tx, ctrl_out_rx) = mpsc::channel::<Vec<u8>>(1024);
-    let (dgram_out_tx, dgram_out_rx) = mpsc::channel::<Vec<u8>>(4096);
+    let (data_out_tx, data_out_rx) = mpsc::channel::<Vec<u8>>(1024);
+    let (ctrl_out_tx, ctrl_out_rx) = mpsc::channel::<Vec<u8>>(512);
+    let (dgram_out_tx, dgram_out_rx) = mpsc::channel::<Vec<u8>>(1024);
 
     let on_data_cb = cfg.on_data.clone();
     let data_cb: KcpDataCallback = Arc::new(move |msg| {
@@ -331,7 +414,13 @@ pub async fn new_transport(cfg: TransportConfig) -> anyhow::Result<Arc<dyn Trans
         auto_confirm_targeted: opts.auto_confirm_targeted,
         fps,
         batch_size,
+        sample_cap,
+        key_ms,
         snd_wnd,
+        trace_samples: std::env::var_os("VKS_SAMPLE_TRACE").is_some(),
+        created_at: Instant::now(),
+        last_rx_ms: AtomicU64::new(0),
+        pli_requested: AtomicBool::new(false),
         on_peer_data: cfg.on_peer_data,
         on_control_data: RwLock::new(None),
         on_control_peer_data: RwLock::new(None),
@@ -371,13 +460,15 @@ pub async fn new_transport(cfg: TransportConfig) -> anyhow::Result<Arc<dyn Trans
         }
     }));
 
-    // Install engine video sample writer sink.
-    let sess_tx = Arc::clone(&session);
-    *tr.sample_sink.write() = Some(Arc::new(move |sample: &[u8], dur: Duration| {
-        sess_tx.write_video_sample("video/VP8", sample, dur).is_ok()
+    // Wire RTCP PLI/FIR callback so SFU keyframe requests trigger an on-demand keyframe.
+    let tr_pli = Arc::downgrade(&tr);
+    session.set_pli_callback(Arc::new(move || {
+        if let Some(t) = tr_pli.upgrade() {
+            t.pli_requested.store(true, Ordering::Release);
+        }
     }));
 
-    // Launch paced writer loop (90fps default) with priority: keepalive -> control -> datagram -> bulk data.
+    // Launch paced writer loop with priority: startup/PLI keyframe -> control -> datagram -> bulk data.
     tr.spawn_writer(data_out_rx, ctrl_out_rx, dgram_out_rx);
 
     Ok(tr)
@@ -393,15 +484,33 @@ impl Vp8Transport {
     pub fn write_sample(&self, mut data: Vec<u8>) -> bool {
         mark_interframe_if_data(&mut data);
         let sink = self.sample_sink.read().clone();
-        let Some(sink) = sink else {
-            return false;
-        };
         let adv = self.rtp_clock.lock().advance(Instant::now());
-        if adv > 0 {
-            // Move RTP clock first with an empty sample (SkipSamples: advances timestamp, no packet).
-            let _ = sink(&[], RtpClock::ticks_to_duration(adv));
-        }
-        let ok = sink(&data, Duration::ZERO);
+        let adv_dur = if adv > 0 {
+            RtpClock::ticks_to_duration(adv)
+        } else {
+            Duration::ZERO
+        };
+        let ok = if let Some(sink) = sink {
+            if adv > 0 {
+                // Move RTP clock first with an empty sample (SkipSamples: advances timestamp, no packet).
+                let _ = sink(&[], adv_dur);
+            }
+            sink(&data, Duration::ZERO)
+        } else {
+            if self.trace_samples {
+                eprintln!(
+                    "[VP8 TX ep={:08x} t={}ms] len={} b0={:#04x} adv={:?}",
+                    self.local_epoch.load(Ordering::Relaxed),
+                    self.created_at.elapsed().as_millis(),
+                    data.len(),
+                    data.first().copied().unwrap_or(0),
+                    adv_dur
+                );
+            }
+            self.session
+                .write_video_sample_paced("video/VP8", &data, adv_dur)
+                .is_ok()
+        };
         if ok {
             self.limiter.charge(data.len());
         }
@@ -419,19 +528,26 @@ impl Vp8Transport {
         }
         let this = Arc::clone(self);
         let frame_interval = Duration::from_secs_f64(1.0 / this.fps as f64);
-        let keepalive_every =
-            (Duration::from_millis(500).as_nanos() / frame_interval.as_nanos()).max(1) as usize;
-        let force_ka_every =
-            (Duration::from_secs(5).as_nanos() / frame_interval.as_nanos()).max(1) as usize;
 
         let handle = tokio::spawn(async move {
             let mut iv = tokio::time::interval(frame_interval);
             iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            let mut ticks_since_ka = 0usize;
-            let mut idle_ticks = 0usize;
+            let mut sent_startup_ka = false;
+            let mut last_ka_at: Option<Instant> = None;
+            let mut last_activity_at = Instant::now();
+            let mut last_bulk_tick = Instant::now();
             let mut pending_ctrl: VecDeque<Vec<u8>> = VecDeque::new();
             let mut pending_dgram: VecDeque<Vec<u8>> = VecDeque::new();
             let mut pending_data: VecDeque<Vec<u8>> = VecDeque::new();
+            // Dedicated slot for an already-assembled sample whose write returned backpressure,
+            // so it is flushed verbatim on retry and never re-entered into `batch_kcp_frames`
+            // (which would otherwise double-wrap `OLKB`).
+            let mut pending_sample: Option<Vec<u8>> = None;
+            // Yandex Goolom SFU buffers the most recent VP8 frame until a subsequent frame
+            // arrives on the same SSRC; emit one bare 36-byte interframe (`0x31`) on the next
+            // quiet tick after a burst so interactive/tail frames flush in ~1 frame instead of
+            // waiting for `WARM_IDLE_KEY_MS`.
+            let mut need_tail_flush = false;
 
             loop {
                 iv.tick().await;
@@ -442,25 +558,55 @@ impl Vp8Transport {
                     continue;
                 }
 
-                // Priority 0: periodic clean VP8 keyframe so SFU decoder stays alive.
-                ticks_since_ka += 1;
-                if ticks_since_ka >= force_ka_every {
-                    ticks_since_ka = 0;
+                let now = Instant::now();
+                let since_last_ka_ms = last_ka_at
+                    .map(|t| now.saturating_duration_since(t).as_millis() as u64)
+                    .unwrap_or(u64::MAX);
+
+                // Priority 0: send bare VP8 keyframe ONLY on:
+                //   (a) startup (so SFU latches the track immediately),
+                //   (b) explicit RTCP PLI/FIR from SFU (rate-limited by cooldown),
+                //   (c) explicit VKS_VP8_KEYMS > 0 override, OR
+                //   (d) prolonged RX stall (>= 15s without any incoming sample from peer).
+                // Never inject unsolicited periodic keyframes during healthy active flow:
+                // Yandex Goolom SFU drops ~250ms of frames after each mid-stream keyframe.
+                let pli = this.pli_requested.swap(false, Ordering::AcqRel);
+                let elapsed_ms = now
+                    .saturating_duration_since(this.created_at)
+                    .as_millis() as u64;
+                let last_rx = this.last_rx_ms.load(Ordering::Acquire);
+                let rx_stalled = elapsed_ms >= STALL_NO_RX_MS
+                    && elapsed_ms.saturating_sub(last_rx) >= STALL_NO_RX_MS;
+
+                let need_ka = !sent_startup_ka
+                    || (pli && since_last_ka_ms >= KEYFRAME_MIN_COOLDOWN_MS)
+                    || (this.key_ms > 0 && since_last_ka_ms >= this.key_ms)
+                    || (rx_stalled && since_last_ka_ms >= STALL_RECOVERY_KEY_MS);
+
+                if need_ka {
                     let hdr =
                         build_epoch_header(this.token, this.local_epoch.load(Ordering::Relaxed), 0);
-                    let _ = this.write_sample(hdr.to_vec());
+                    if this.write_sample(hdr.to_vec()) {
+                        sent_startup_ka = true;
+                        last_ka_at = Some(now);
+                        last_activity_at = now;
+                        need_tail_flush = false;
+                    }
                 }
+
+                let mut sent_payload = false;
 
                 // Priority 1: drain queued control frames (re-queue head on WouldBlock / backpressure).
                 while let Ok(frame) = ctrl_rx.try_recv() {
                     pending_ctrl.push_back(frame);
                 }
                 while let Some(frame) = pending_ctrl.pop_front() {
-                    idle_ticks = 0;
                     if !this.write_sample(frame.clone()) {
                         pending_ctrl.push_front(frame);
                         break;
                     }
+                    sent_payload = true;
+                    last_activity_at = now;
                 }
 
                 // Priority 2: drain queued lossy datagrams (bounded retry on backpressure).
@@ -471,65 +617,120 @@ impl Vp8Transport {
                     pending_dgram.push_back(dg);
                 }
                 while let Some(dg) = pending_dgram.pop_front() {
-                    idle_ticks = 0;
                     if !this.write_sample(dg.clone()) {
                         pending_dgram.push_front(dg);
                         break;
                     }
+                    sent_payload = true;
+                    last_activity_at = now;
                 }
 
                 // Priority 3: drain batched bulk KCP data frames in strict FIFO order under rate limiter.
-                let first = pending_data
-                    .pop_front()
-                    .or_else(|| data_rx.try_recv().ok());
-                let Some(first) = first else {
-                    idle_ticks += 1;
-                    if idle_ticks >= keepalive_every {
-                        idle_ticks = 0;
+                // Compensate coarse OS timer quanta (e.g. 15.6ms on Windows vs 4.16ms target interval)
+                // by allowing up to `MAX_CATCHUP_SAMPLES_PER_TICK` samples proportional to elapsed time.
+                let dt_ns = now.saturating_duration_since(last_bulk_tick).as_nanos();
+                let budget = ((dt_ns / frame_interval.as_nanos().max(1)) as usize)
+                    .clamp(1, MAX_CATCHUP_SAMPLES_PER_TICK);
+                last_bulk_tick = now;
+
+                for _ in 0..budget {
+                    if let Some(sample) = pending_sample.take() {
+                        if !this.limiter.ready(sample.len()) {
+                            pending_sample = Some(sample);
+                            break;
+                        }
+                        if !this.write_sample(sample.clone()) {
+                            pending_sample = Some(sample);
+                            break;
+                        }
+                        sent_payload = true;
+                        last_activity_at = now;
+                        continue;
+                    }
+
+                    let first = pending_data
+                        .pop_front()
+                        .or_else(|| data_rx.try_recv().ok());
+                    let Some(first) = first else {
+                        break;
+                    };
+
+                    if !this.limiter.ready(first.len()) {
+                        pending_data.push_front(first);
+                        break;
+                    }
+
+                    let mut extra = Vec::new();
+                    while extra.len() + 1 < this.batch_size {
+                        if let Some(f) = pending_data.pop_front() {
+                            extra.push(f);
+                        } else if let Ok(f) = data_rx.try_recv() {
+                            extra.push(f);
+                        } else {
+                            break;
+                        }
+                    }
+                    let (sample, leftover) = batch_kcp_frames(
+                        EPOCH_HDR_LEN,
+                        &KCP_BATCH_MAGIC,
+                        first,
+                        &mut extra,
+                        this.batch_size,
+                        this.sample_cap,
+                    );
+                    // Preserve strict FIFO ordering for any unconsumed frames (leftover first, then extra)
+                    // so future ticks batch them under `self.limiter` instead of sending them out of order.
+                    for rem in extra.into_iter().rev() {
+                        pending_data.push_front(rem);
+                    }
+                    if let Some(lo) = leftover {
+                        pending_data.push_front(lo);
+                    }
+                    if !this.write_sample(sample.clone()) {
+                        pending_sample = Some(sample);
+                        break;
+                    }
+                    sent_payload = true;
+                    last_activity_at = now;
+                }
+
+                if sent_payload {
+                    need_tail_flush = true;
+                } else if need_tail_flush
+                    && pending_sample.is_none()
+                    && pending_data.is_empty()
+                    && pending_ctrl.is_empty()
+                    && pending_dgram.is_empty()
+                {
+                    let flush = build_padded_tail_flush(
+                        this.token,
+                        this.local_epoch.load(Ordering::Relaxed),
+                    );
+                    if this.write_sample(flush) {
+                        need_tail_flush = false;
+                        last_activity_at = now;
+                    }
+                } else if pending_sample.is_none() && pending_data.is_empty() {
+                    let idle_ms = now
+                        .saturating_duration_since(last_activity_at)
+                        .as_millis() as u64;
+                    let target_idle_ms = if last_rx == 0 {
+                        COLD_IDLE_KEY_MS
+                    } else {
+                        WARM_IDLE_KEY_MS
+                    };
+                    if idle_ms >= target_idle_ms {
                         let hdr = build_epoch_header(
                             this.token,
                             this.local_epoch.load(Ordering::Relaxed),
                             0,
                         );
-                        let _ = this.write_sample(hdr.to_vec());
+                        if this.write_sample(hdr.to_vec()) {
+                            sent_startup_ka = true;
+                            last_ka_at = Some(now);
+                            last_activity_at = now;
+                        }
                     }
-                    continue;
-                };
-
-                if !this.limiter.ready(first.len()) {
-                    pending_data.push_front(first);
-                    continue;
-                }
-                idle_ticks = 0;
-
-                let mut extra = Vec::new();
-                while extra.len() + 1 < this.batch_size {
-                    if let Some(f) = pending_data.pop_front() {
-                        extra.push(f);
-                    } else if let Ok(f) = data_rx.try_recv() {
-                        extra.push(f);
-                    } else {
-                        break;
-                    }
-                }
-                let (sample, leftover) = batch_kcp_frames(
-                    EPOCH_HDR_LEN,
-                    &KCP_BATCH_MAGIC,
-                    first,
-                    &mut extra,
-                    this.batch_size,
-                    MAX_SAMPLE_BYTES,
-                );
-                // Preserve strict FIFO ordering for any unconsumed frames (leftover first, then extra)
-                // so future ticks batch them under `self.limiter` instead of sending them out of order.
-                for rem in extra.into_iter().rev() {
-                    pending_data.push_front(rem);
-                }
-                if let Some(lo) = leftover {
-                    pending_data.push_front(lo);
-                }
-                if !this.write_sample(sample.clone()) {
-                    pending_data.push_front(sample);
                 }
             }
         });
@@ -615,6 +816,23 @@ impl Vp8Transport {
         if dst != 0 && base_dst != local {
             return; // addressed to another participant
         }
+
+        if self.trace_samples {
+            eprintln!(
+                "[VP8 RX me={:08x} t={}ms] from={:08x} dst={:08x} len={} b0={:#04x}",
+                local,
+                self.created_at.elapsed().as_millis(),
+                base_src,
+                base_dst,
+                sample.len(),
+                sample.first().copied().unwrap_or(0)
+            );
+        }
+        // Stamp last remote RX timestamp (non-zero) for stall-recovery & warm idle keepalive.
+        self.last_rx_ms.store(
+            (self.created_at.elapsed().as_millis() as u64).max(1),
+            Ordering::Release,
+        );
 
         let payload = &sample[EPOCH_HDR_LEN..];
         if payload.is_empty() {

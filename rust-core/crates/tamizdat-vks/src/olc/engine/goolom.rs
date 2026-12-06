@@ -25,13 +25,14 @@ use tokio::sync::{mpsc, Notify};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use uuid::Uuid;
-use webrtc::api::interceptor_registry::register_default_interceptors;
+use webrtc::api::interceptor_registry::{configure_rtcp_reports, configure_twcc};
 use webrtc::api::media_engine::MediaEngine;
 use webrtc::api::setting_engine::SettingEngine;
 use webrtc::api::APIBuilder;
 use webrtc::ice::network_type::NetworkType;
 use webrtc::ice_transport::ice_candidate::RTCIceCandidateInit;
 use webrtc::ice_transport::ice_server::RTCIceServer;
+use webrtc::interceptor::nack::responder::Responder as NackResponder;
 use webrtc::interceptor::registry::Registry;
 use webrtc::media::Sample;
 use webrtc::peer_connection::configuration::RTCConfiguration;
@@ -39,10 +40,15 @@ use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
 use webrtc::peer_connection::policy::ice_transport_policy::RTCIceTransportPolicy;
 use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
 use webrtc::peer_connection::RTCPeerConnection;
+use webrtc::rtcp::payload_feedbacks::full_intra_request::FullIntraRequest;
+use webrtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
 use webrtc::rtp::codecs::vp8::Vp8Packet;
 use webrtc::rtp::packet::Packet as RtpPacket;
 use webrtc::rtp::packetizer::Depacketizer;
-use webrtc::rtp_transceiver::rtp_codec::{RTCRtpCodecCapability, RTPCodecType};
+use webrtc::rtp_transceiver::rtp_codec::{
+    RTCRtpCodecCapability, RTCRtpCodecParameters, RTPCodecType,
+};
+use webrtc::rtp_transceiver::RTCPFeedback;
 use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSample;
 use webrtc::track::track_local::TrackLocal;
 
@@ -55,14 +61,22 @@ pub const MAX_DATACHANNEL_MESSAGE: usize = 12_288;
 /// Matches the default WebRTC NACK generator window (8192 packets) so retransmitted RTP packets
 /// are never dropped by SRTP replay protection as duplicates.
 pub const SRTP_REPLAY_PROTECTION_WINDOW: usize = 8_192;
-pub const RTP_REORDER_WINDOW: usize = 32;
+pub const RTP_REORDER_WINDOW: usize = 256;
 pub const RTP_REORDER_HOLE_WAIT: Duration = Duration::from_millis(100);
 pub const MAX_ASSEMBLED_FRAME_SIZE: usize = 64 * 1024;
 const DEFAULT_TELEMETRY_INTERVAL: Duration = Duration::from_secs(20);
-const WS_PING_INTERVAL: Duration = Duration::from_secs(20);
+const APP_PING_INTERVAL: Duration = Duration::from_secs(5);
+const WS_PING_INTERVAL: Duration = Duration::from_secs(30);
 const WS_READ_TIMEOUT: Duration = Duration::from_secs(60);
 const WS_TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const TX_QUEUE_CAPACITY: usize = 256;
+const TX_QUEUE_CAPACITY: usize = 1024;
+
+#[derive(Debug)]
+struct VideoWriteItem {
+    /// Optional RTP clock advance emitted as an empty SkipSamples write immediately before `sample`.
+    advance: Duration,
+    sample: Sample,
+}
 
 /// RFC 1982 wrap-around aware sequence number comparison (`a < b`).
 #[inline]
@@ -132,6 +146,34 @@ impl RtpReorderBuffer {
             if now.saturating_duration_since(since) < self.hole_wait {
                 return;
             }
+        }
+        self.skip_to_oldest();
+        self.drain(&mut deliver);
+        if self.pkts.is_empty() {
+            self.hole_since = None;
+            self.hole_seq = None;
+        } else {
+            self.hole_since = Some(now);
+            self.hole_seq = Some(self.next_seq);
+        }
+    }
+
+    /// Returns the instant at which the currently buffered head hole will expire,
+    /// so async readers can flush pending packets even when no subsequent RTP packet arrives.
+    pub fn next_hole_deadline(&self) -> Option<Instant> {
+        if self.pkts.is_empty() {
+            return None;
+        }
+        self.hole_since.map(|since| since + self.hole_wait)
+    }
+
+    /// Flushes an expired head hole without waiting for another incoming RTP packet.
+    pub fn flush_expired(&mut self, now: Instant, mut deliver: impl FnMut(RtpPacket)) {
+        let Some(since) = self.hole_since else {
+            return;
+        };
+        if self.pkts.is_empty() || now.saturating_duration_since(since) < self.hole_wait {
+            return;
         }
         self.skip_to_oldest();
         self.drain(&mut deliver);
@@ -376,7 +418,7 @@ pub struct GoolomSession {
     pc_sub: RwLock<Option<Arc<RTCPeerConnection>>>,
     pc_pub: RwLock<Option<Arc<RTCPeerConnection>>>,
     dc_tx: RwLock<Option<mpsc::Sender<Bytes>>>,
-    video_tx: RwLock<Option<mpsc::Sender<Sample>>>,
+    video_tx: RwLock<Option<mpsc::Sender<VideoWriteItem>>>,
     ws_tx: RwLock<Option<mpsc::UnboundedSender<WsMessage>>>,
     sub_ready: Arc<AtomicBool>,
     pub_ready: Arc<AtomicBool>,
@@ -560,6 +602,9 @@ impl GoolomSession {
         // rejected as SRTP replay duplicates (`srtp index=...: duplicated` storm).
         se.set_srtp_replay_protection_window(SRTP_REPLAY_PROTECTION_WINDOW);
         se.set_srtcp_replay_protection_window(SRTP_REPLAY_PROTECTION_WINDOW);
+        // Match vendored webrtc-ice RECEIVE_MTU (8192) so webrtc::mux::read_loop never hits
+        // ErrBufferShort (which in webrtc 0.14 re-dispatches stale buffer bytes).
+        se.set_receive_mtu(8_192);
         se
     }
 
@@ -567,7 +612,47 @@ impl GoolomSession {
         let mut m = MediaEngine::default();
         m.register_default_codecs()?;
         let mut registry = Registry::new();
-        registry = register_default_interceptors(registry, &mut m)?;
+        // Register NACK/PLI SDP feedback + NACK Responder (so pc_pub retransmits when SFU NACKs),
+        // but intentionally OMIT `nack::generator::Generator` on pc_sub: webrtc-rs's generator has
+        // an unbounded 8192-seq re-request window every 100ms which triggers `Too many reports` and
+        // 100k+ `srtp duplicated` storms whenever Goolom SFU drops frames without renumbering.
+        // End-to-end reliability is handled cleanly by KCP ARQ inside `vp8channel`.
+        m.register_feedback(
+            RTCPFeedback {
+                typ: "nack".to_owned(),
+                parameter: String::new(),
+            },
+            RTPCodecType::Video,
+        );
+        m.register_feedback(
+            RTCPFeedback {
+                typ: "nack".to_owned(),
+                parameter: "pli".to_owned(),
+            },
+            RTPCodecType::Video,
+        );
+        registry.add(Box::new(NackResponder::builder()));
+        registry = configure_rtcp_reports(registry);
+        // Enable both TWCC sender header extension and receiver reports (Goolom publisherSdpAnswer
+        // negotiates `extmap:4 transport-wide-cc-extensions-01` + `rtcp-fb:96 transport-cc`).
+        registry = configure_twcc(registry, &mut m)?;
+        // Register RFC 4588 `video/rtx` (apt=96 for VP8) so Goolom SFU sends BWE probe padding
+        // on the dedicated RTX SSRC (from `a=ssrc-group:FID`) instead of falling back to repeating
+        // recent media packets on the primary SSRC (which caused 150k-210k/min `srtp duplicated`).
+        m.register_codec(
+            RTCRtpCodecParameters {
+                capability: RTCRtpCodecCapability {
+                    mime_type: "video/rtx".to_owned(),
+                    clock_rate: 90_000,
+                    channels: 0,
+                    sdp_fmtp_line: "apt=96".to_owned(),
+                    rtcp_feedback: vec![],
+                },
+                payload_type: 97,
+                ..Default::default()
+            },
+            RTPCodecType::Video,
+        )?;
         let se = Self::build_setting_engine(env_flag_enabled("VKS_FORCE_TCP"));
         Ok(APIBuilder::new()
             .with_media_engine(m)
@@ -638,20 +723,37 @@ impl EngineSession for GoolomSession {
         });
         self.tasks.lock().push(write_h);
 
-        // Periodic WebSocket Ping keepalive so half-open signaling links fail promptly.
+        // Periodic Goolom JSON app-level `ping` (every 5s, matching Go `signaling.go:keepAlive`)
+        // plus RFC 6455 WebSocket Ping (every 30s). Without app-level JSON pings, Goolom SFU
+        // closes the signaling WebSocket after exactly 60s of signaling silence.
         let closed_ping = Arc::clone(&self.closed);
         let ping_tx = out_tx.clone();
         let ping_h = tokio::spawn(async move {
-            let mut iv = tokio::time::interval(WS_PING_INTERVAL);
-            iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            iv.tick().await;
+            let mut app_iv = tokio::time::interval(APP_PING_INTERVAL);
+            app_iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            app_iv.tick().await;
+            let mut ws_iv = tokio::time::interval(WS_PING_INTERVAL);
+            ws_iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            ws_iv.tick().await;
             loop {
-                iv.tick().await;
-                if closed_ping.load(Ordering::Acquire) {
-                    break;
-                }
-                if ping_tx.send(WsMessage::Ping(Bytes::new())).is_err() {
-                    break;
+                tokio::select! {
+                    _ = app_iv.tick() => {
+                        if closed_ping.load(Ordering::Acquire) || ping_tx.is_closed() {
+                            break;
+                        }
+                        Self::send_json(
+                            &ping_tx,
+                            &json!({ "uid": Uuid::new_v4().to_string(), "ping": {} }),
+                        );
+                    }
+                    _ = ws_iv.tick() => {
+                        if closed_ping.load(Ordering::Acquire) {
+                            break;
+                        }
+                        if ping_tx.send(WsMessage::Ping(Bytes::new())).is_err() {
+                            break;
+                        }
+                    }
                 }
             }
         });
@@ -735,18 +837,52 @@ impl EngineSession for GoolomSession {
                 "video0".to_owned(),
                 "goolom-stream".to_owned(),
             ));
-            let _sender = pc_pub
+            let sender = pc_pub
                 .add_track(Arc::clone(&track) as Arc<dyn TrackLocal + Send + Sync>)
                 .await?;
+            // Drain RTCP on publisher sender so `interceptor::nack::responder` actively services
+            // incoming SFU NACK retransmissions, SRTCP buffers never stall, and PLI/FIR triggers
+            // an on-demand VP8 keyframe.
+            let closed_pub_rtcp = Arc::clone(&self.closed);
+            let cbs_pub_rtcp = Arc::clone(&self.callbacks);
+            let pub_rtcp_h = tokio::spawn(async move {
+                while !closed_pub_rtcp.load(Ordering::Acquire) {
+                    let Ok((pkts, _)) = sender.read_rtcp().await else {
+                        break;
+                    };
+                    for p in pkts {
+                        let any = p.as_any();
+                        if any.is::<PictureLossIndication>() || any.is::<FullIntraRequest>() {
+                            cbs_pub_rtcp.fire_pli();
+                        }
+                    }
+                }
+            });
+            self.tasks.lock().push(pub_rtcp_h);
+
             let track_w = Arc::clone(&track);
             let (video_tx, video_write_h) = spawn_fifo_writer(
                 Arc::clone(&self.closed),
                 TX_QUEUE_CAPACITY,
-                move |sample: Sample| {
+                move |item: VideoWriteItem| {
                     let track = Arc::clone(&track_w);
                     async move {
+                        if !item.advance.is_zero() {
+                            let skip = Sample {
+                                data: Bytes::new(),
+                                duration: item.advance,
+                                ..Default::default()
+                            };
+                            track
+                                .write_sample(&skip)
+                                .await
+                                .map_err(|e| format!("goolom: video clock advance failed: {e}"))?;
+                        }
+                        if item.sample.data.is_empty() && item.sample.duration.is_zero() {
+                            return Ok(());
+                        }
                         track
-                            .write_sample(&sample)
+                            .write_sample(&item.sample)
                             .await
                             .map_err(|e| format!("goolom: video write_sample failed: {e}"))
                     }
@@ -780,12 +916,29 @@ impl EngineSession for GoolomSession {
         let cbs_track = Arc::clone(&self.callbacks);
         let closed_track = Arc::clone(&self.closed);
         let tasks_track = Arc::clone(&self.tasks);
-        pc_sub.on_track(Box::new(move |track, _receiver, _transceiver| {
+        pc_sub.on_track(Box::new(move |track, receiver, _transceiver| {
             let cbs = Arc::clone(&cbs_track);
             let closed = Arc::clone(&closed_track);
             let tasks = Arc::clone(&tasks_track);
             Box::pin(async move {
-                if track.kind() != RTPCodecType::Video {
+                // Drain incoming RTCP (SR/RR) on subscriber receiver so SRTCP buffers never fill.
+                let closed_rtcp = Arc::clone(&closed);
+                let recv_rtcp_h = tokio::spawn(async move {
+                    while !closed_rtcp.load(Ordering::Acquire) {
+                        if receiver.read_rtcp().await.is_err() {
+                            break;
+                        }
+                    }
+                });
+                tasks.lock().push(recv_rtcp_h);
+
+                if track.kind() != RTPCodecType::Video
+                    || track
+                        .codec()
+                        .capability
+                        .mime_type
+                        .eq_ignore_ascii_case("video/rtx")
+                {
                     let drain_h = tokio::spawn(async move {
                         while !closed.load(Ordering::Acquire) {
                             if track.read_rtp().await.is_err() {
@@ -796,20 +949,59 @@ impl EngineSession for GoolomSession {
                     tasks.lock().push(drain_h);
                     return;
                 }
-                let read_track_h = tokio::spawn(async move {
-                    let mut reorder = RtpReorderBuffer::default();
-                    let mut assembler = Vp8FrameAssembler::default();
-                    while !closed.load(Ordering::Acquire) {
+                let (rtp_tx, mut rtp_rx) = mpsc::channel::<RtpPacket>(512);
+                let closed_rx = Arc::clone(&closed);
+                // `TrackRemote::read_rtp()` is not cancel-safe: keep it in a dedicated task
+                // and perform hole-expiry `tokio::select!` on the cancel-safe `mpsc::Receiver`.
+                let rtp_reader_h = tokio::spawn(async move {
+                    while !closed_rx.load(Ordering::Acquire) {
                         let Ok((pkt, _)) = track.read_rtp().await else {
                             break;
                         };
-                        reorder.push(pkt, Instant::now(), |ordered| {
-                            if let Some(frame) = assembler.process_rtp(&ordered) {
-                                if let Some(cb) = cbs.video_handler.read().clone() {
-                                    cb(&frame);
+                        if rtp_tx.send(pkt).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+                tasks.lock().push(rtp_reader_h);
+
+                let read_track_h = tokio::spawn(async move {
+                    let mut reorder = RtpReorderBuffer::default();
+                    let mut assembler = Vp8FrameAssembler::default();
+                    let deliver = |ordered: RtpPacket, asm: &mut Vp8FrameAssembler| {
+                        if let Some(frame) = asm.process_rtp(&ordered) {
+                            if let Some(cb) = cbs.video_handler.read().clone() {
+                                cb(&frame);
+                            }
+                        }
+                    };
+                    while !closed.load(Ordering::Acquire) {
+                        if let Some(deadline) = reorder.next_hole_deadline() {
+                            let sleep_dur = deadline.saturating_duration_since(Instant::now());
+                            tokio::select! {
+                                biased;
+                                maybe_pkt = rtp_rx.recv() => {
+                                    let Some(pkt) = maybe_pkt else {
+                                        break;
+                                    };
+                                    reorder.push(pkt, Instant::now(), |ordered| {
+                                        deliver(ordered, &mut assembler);
+                                    });
+                                }
+                                _ = tokio::time::sleep(sleep_dur) => {
+                                    reorder.flush_expired(Instant::now(), |ordered| {
+                                        deliver(ordered, &mut assembler);
+                                    });
                                 }
                             }
-                        });
+                        } else {
+                            let Some(pkt) = rtp_rx.recv().await else {
+                                break;
+                            };
+                            reorder.push(pkt, Instant::now(), |ordered| {
+                                deliver(ordered, &mut assembler);
+                            });
+                        }
                     }
                 });
                 tasks.lock().push(read_track_h);
@@ -1039,6 +1231,17 @@ impl EngineSession for GoolomSession {
         let notify_sig = Arc::clone(&self.closed_notify);
         let cbs_sig = Arc::clone(&self.callbacks);
 
+        let sig_log = env_flag_enabled("VKS_SIG_LOG");
+        if sig_log {
+            let s = sh_body.to_string();
+            let preview = if s.len() > 1500 {
+                &s[..s.floor_char_boundary(1500)]
+            } else {
+                &s
+            };
+            tracing::info!("goolom sig serverHello: {preview}");
+        }
+
         let read_h = tokio::spawn(async move {
             let mut pub_sent = false;
             let mut ended_conference = false;
@@ -1077,6 +1280,25 @@ impl EngineSession for GoolomSession {
                         _ => continue,
                     }
                 };
+                if sig_log {
+                    if let Some(obj) = val.as_object() {
+                        for (k, v) in obj {
+                            if matches!(
+                                k.as_str(),
+                                "uid" | "ping" | "pong" | "ack" | "vadActivity" | "webrtcIceCandidate"
+                            ) {
+                                continue;
+                            }
+                            let s = v.to_string();
+                            let preview = if s.len() > 1500 {
+                                &s[..s.floor_char_boundary(1500)]
+                            } else {
+                                &s
+                            };
+                            tracing::info!("goolom sig {k}: {preview}");
+                        }
+                    }
+                }
                 let uid = val.get("uid").and_then(Value::as_str).unwrap_or("");
 
                 if val.get("serverHello").is_some() && !uid.is_empty() {
@@ -1269,12 +1491,45 @@ impl EngineSession for GoolomSession {
                 "goolom video track not attached",
             )
         })?;
-        let sample = Sample {
-            data: Bytes::copy_from_slice(data),
-            duration,
-            ..Default::default()
+        let item = VideoWriteItem {
+            advance: Duration::ZERO,
+            sample: Sample {
+                data: Bytes::copy_from_slice(data),
+                duration,
+                ..Default::default()
+            },
         };
-        tx.try_send(sample).map_err(|e| match e {
+        tx.try_send(item).map_err(|e| match e {
+            mpsc::error::TrySendError::Full(_) => {
+                io::Error::new(io::ErrorKind::WouldBlock, "goolom: video tx queue full")
+            }
+            mpsc::error::TrySendError::Closed(_) => {
+                io::Error::new(io::ErrorKind::BrokenPipe, "goolom: video tx writer closed")
+            }
+        })
+    }
+
+    fn write_video_sample_paced(
+        &self,
+        _mime: &str,
+        data: &[u8],
+        advance: Duration,
+    ) -> io::Result<()> {
+        let tx = self.video_tx.read().clone().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotConnected,
+                "goolom video track not attached",
+            )
+        })?;
+        let item = VideoWriteItem {
+            advance,
+            sample: Sample {
+                data: Bytes::copy_from_slice(data),
+                duration: Duration::ZERO,
+                ..Default::default()
+            },
+        };
+        tx.try_send(item).map_err(|e| match e {
             mpsc::error::TrySendError::Full(_) => {
                 io::Error::new(io::ErrorKind::WouldBlock, "goolom: video tx queue full")
             }
@@ -1286,6 +1541,10 @@ impl EngineSession for GoolomSession {
 
     fn set_video_sample_handler(&self, cb: VideoSampleCallback) {
         *self.callbacks.video_handler.write() = Some(cb);
+    }
+
+    fn set_pli_callback(&self, cb: Arc<dyn Fn() + Send + Sync>) {
+        *self.callbacks.pli_cb.write() = Some(cb);
     }
 
     fn close(&self) -> io::Result<()> {
@@ -1426,9 +1685,14 @@ mod tests {
         let (vid_tx, vid_h) = spawn_fifo_writer(
             Arc::clone(&session.closed),
             TX_QUEUE_CAPACITY,
-            move |sample: Sample| {
+            move |item: VideoWriteItem| {
                 let vid_cb = Arc::clone(&vid_cb);
                 async move {
+                    if !item.advance.is_zero() {
+                        tokio::time::sleep(Duration::from_millis(4)).await;
+                        vid_cb.lock().push((true, 0, item.advance));
+                    }
+                    let sample = item.sample;
                     // Empty RTP clock advance sleeps longer than data samples; unserialized spawn
                     // would deliver data before its own clock advance.
                     let delay_ms = if sample.data.is_empty() { 4 } else { 0 };
@@ -1577,6 +1841,47 @@ mod tests {
             applied.ice_servers[0].urls[0],
             "turns:turn.tel.yandex.net:443?transport=tcp"
         );
+        let _ = pc.close().await;
+    }
+
+    #[tokio::test]
+    async fn subscriber_answer_negotiates_vp8_and_rtx_on_goolom_offer() {
+        let offer_sdp = concat!(
+            "v=0\r\n",
+            "o=- 617794954841553135 1796579764 IN IP4 0.0.0.0\r\n",
+            "s=-\r\n",
+            "t=0 0\r\n",
+            "a=group:BUNDLE video_AA\r\n",
+            "m=video 9 UDP/TLS/RTP/SAVPF 96 97\r\n",
+            "c=IN IP4 0.0.0.0\r\n",
+            "a=setup:actpass\r\n",
+            "a=mid:video_AA\r\n",
+            "a=ice-ufrag:TgQtbfRHnBDoQxhH\r\n",
+            "a=ice-pwd:qLedwCKNzUwSPLzxIxjppssOvPchFsBf\r\n",
+            "a=fingerprint:sha-256 0B:AA:DD:C9:B1:48:EA:00:0C:A7:B3:81:C0:60:8F:65:E4:47:47:D1:94:3F:21:98:CA:85:4F:28:08:56:6E:44\r\n",
+            "a=rtcp-mux\r\n",
+            "a=rtpmap:96 VP8/90000\r\n",
+            "a=rtcp-fb:96 nack\r\n",
+            "a=rtcp-fb:96 nack pli\r\n",
+            "a=rtcp-fb:96 goog-remb\r\n",
+            "a=rtpmap:97 rtx/90000\r\n",
+            "a=fmtp:97 apt=96\r\n",
+            "a=ssrc-group:FID 26813754 2504034804\r\n",
+            "a=ssrc:26813754 cname:test-cname\r\n",
+            "a=ssrc:2504034804 cname:test-cname\r\n",
+            "a=sendrecv\r\n",
+        );
+        let api = GoolomSession::build_api().await.expect("build_api");
+        let pc = api
+            .new_peer_connection(RTCConfiguration::default())
+            .await
+            .expect("new_pc");
+        pc.set_remote_description(RTCSessionDescription::offer(offer_sdp.to_owned()).expect("offer"))
+            .await
+            .expect("set_remote_description");
+        let ans = pc.create_answer(None).await.expect("create_answer");
+        assert!(ans.sdp.contains("VP8/90000"), "VP8 missing in answer");
+        assert!(ans.sdp.contains("rtx/90000"), "RTX missing in answer:\n{}", ans.sdp);
         let _ = pc.close().await;
     }
 }

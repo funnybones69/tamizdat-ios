@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
@@ -17,6 +17,50 @@ use tracing::{debug, warn};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const DIAL_TIMEOUT: Duration = Duration::from_secs(20);
+const DEFAULT_PROXY_COPY_BUF: usize = 64 * 1024;
+const LOW_MEMORY_PROXY_COPY_BUF: usize = 32 * 1024;
+
+fn is_low_memory_host() -> bool {
+    if let Ok(raw) = std::env::var("TAMIZDAT_LOW_MEMORY") {
+        let v = raw.trim().to_ascii_lowercase();
+        if matches!(v.as_str(), "1" | "true" | "yes" | "on") {
+            return true;
+        }
+        if matches!(v.as_str(), "0" | "false" | "no" | "off") {
+            return false;
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(raw) = std::fs::read_to_string("/proc/meminfo") {
+            for line in raw.lines() {
+                if let Some(rest) = line.strip_prefix("MemTotal:") {
+                    if let Some(kb) = rest
+                        .split_whitespace()
+                        .next()
+                        .and_then(|s| s.parse::<u64>().ok())
+                    {
+                        return kb < 768 * 1024;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Returns the per-direction `copy_bidirectional_with_sizes` buffer size:
+/// 32 KiB on `<768 MiB` routers / `TAMIZDAT_LOW_MEMORY=1`, 64 KiB on desktop.
+pub(crate) fn proxy_copy_buf_size() -> usize {
+    static BUF_SIZE: OnceLock<usize> = OnceLock::new();
+    *BUF_SIZE.get_or_init(|| {
+        if is_low_memory_host() {
+            LOW_MEMORY_PROXY_COPY_BUF
+        } else {
+            DEFAULT_PROXY_COPY_BUF
+        }
+    })
+}
 
 /// SOCKS5 server options.
 #[derive(Debug, Clone, Default)]
@@ -216,7 +260,9 @@ async fn handle_connect(
         .await?;
 
     let mut tunnel = tunnel;
-    let _ = tokio::io::copy_bidirectional(&mut client, &mut tunnel).await;
+    let buf_size = proxy_copy_buf_size();
+    let _ = tokio::io::copy_bidirectional_with_sizes(&mut client, &mut tunnel, buf_size, buf_size)
+        .await;
     Ok(())
 }
 

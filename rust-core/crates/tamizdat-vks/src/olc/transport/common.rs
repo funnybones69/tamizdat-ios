@@ -405,8 +405,8 @@ pub fn crc32c(data: &[u8]) -> u32 {
 pub const KCP_CONV_ID: u32 = 0xC0FF_EE01;
 pub const KCP_LEN_PREFIX: usize = 4;
 pub const KCP_MAX_MESSAGE: usize = 8 * 1024 * 1024;
-pub const KCP_RCV_WND: u16 = 4096;
-pub const KCP_SND_WND: u16 = 4096;
+pub const KCP_RCV_WND: u16 = 2048;
+pub const KCP_SND_WND: u16 = 1024;
 pub const KCP_PACED_SND_WND: u16 = 512;
 
 /// Output sink passed into `kcp::Kcp::new_stream` that stamps the carrier's current epoch header
@@ -560,7 +560,27 @@ impl KcpLane {
         framed.extend_from_slice(&(msg.len() as u32).to_be_bytes());
         framed.extend_from_slice(msg);
 
+        let max_wait = usize::from(self.snd_wnd.max(64));
+        let min_free = (self.out_tx.max_capacity() / 8).max(1);
+        if self.out_tx.capacity() < min_free {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "kcp output queue full",
+            ));
+        }
+
         let mut guard = self.inner.lock();
+        if guard.kcp.wait_snd() >= max_wait {
+            let ms = guard.now_ms();
+            let _ = guard.kcp.update(ms);
+            let _ = guard.kcp.flush();
+            if guard.kcp.wait_snd() >= max_wait {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "kcp send window full",
+                ));
+            }
+        }
         guard
             .kcp
             .send(&framed)
@@ -699,7 +719,11 @@ pub fn batch_kcp_frames(
     max_batch: usize,
     max_sample_bytes: usize,
 ) -> (Vec<u8>, Option<Vec<u8>>) {
-    if first.len() <= hdr_len || max_batch <= 1 || rest.is_empty() {
+    if first.len() <= hdr_len
+        || max_batch <= 1
+        || rest.is_empty()
+        || first[hdr_len..].starts_with(magic)
+    {
         return (first, None);
     }
     let mut sample = Vec::with_capacity(max_sample_bytes.min(8192));

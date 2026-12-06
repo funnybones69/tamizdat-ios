@@ -281,7 +281,11 @@ fn build_transport_config(cli: &Cli) -> Result<TransportConfig> {
 async fn main() -> Result<()> {
     let cli = Cli::parse_from(normalize_os_args(std::env::args_os()));
 
-    let filter = if cli.debug { "debug" } else { "info" };
+    let filter = if cli.debug {
+        "debug,h2=warn,rustls=warn,hyper=warn,hyper_util=warn,reqwest=info,webrtc_srtp=warn,webrtc_ice=info"
+    } else {
+        "info,h2=warn,rustls=warn,hyper=warn,hyper_util=warn,webrtc_srtp=warn"
+    };
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()

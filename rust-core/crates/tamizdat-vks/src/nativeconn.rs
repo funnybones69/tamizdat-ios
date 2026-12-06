@@ -15,6 +15,7 @@
 //!   - Optional `ShortIdAuthenticator` hook for beacon/session validation
 
 use std::collections::{HashMap, VecDeque};
+use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
@@ -180,6 +181,7 @@ pub struct DcConn {
     inner: Arc<DcConnInner>,
     local_addr: String,
     remote_addr: String,
+    write_wait: Option<Pin<Box<tokio::time::Sleep>>>,
 }
 
 impl DcConn {
@@ -257,38 +259,67 @@ impl tokio::io::AsyncRead for DcConn {
 impl tokio::io::AsyncWrite for DcConn {
     fn poll_write(
         self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
+        cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if self.inner.closed.load(Ordering::Acquire) {
+        let this = self.get_mut();
+        if this.inner.closed.load(Ordering::Acquire) {
+            this.write_wait = None;
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "dcConn closed",
             )));
         }
-        let Some(tr) = &self.inner.tr else {
+        if let Some(sleep) = this.write_wait.as_mut() {
+            if sleep.as_mut().poll(cx).is_pending() {
+                return Poll::Pending;
+            }
+            this.write_wait = None;
+        }
+        let Some(tr) = &this.inner.tr else {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::NotConnected,
                 "dcConn unbound",
             )));
         };
-        let peer = self.inner.peer.lock().clone();
+        let peer = this.inner.peer.lock().clone();
         let mut offset = 0usize;
         while offset < buf.len() {
             let end = (offset + DC_CHUNK_SIZE).min(buf.len());
             let mut msg = Vec::with_capacity(DC_TAG_LEN + (end - offset));
-            msg.extend_from_slice(&self.inner.sid);
+            msg.extend_from_slice(&this.inner.sid);
             msg.extend_from_slice(&buf[offset..end]);
-            if let Err(e) = send_to(tr.as_ref(), &peer, &msg) {
-                if let Some(cb) = self.inner.on_write_err.lock().clone() {
-                    cb(&e);
+            match send_to(tr.as_ref(), &peer, &msg) {
+                Ok(()) => {
+                    offset = end;
                 }
-                if offset > 0 {
-                    return Poll::Ready(Ok(offset));
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    // Transient carrier backpressure (e.g. KCP send window full): yield without
+                    // calling `on_write_err` so the room session stays alive.
+                    if offset > 0 {
+                        return Poll::Ready(Ok(offset));
+                    }
+                    let sleep = this
+                        .write_wait
+                        .get_or_insert_with(|| Box::pin(tokio::time::sleep(Duration::from_millis(2))));
+                    if sleep.as_mut().poll(cx).is_pending() {
+                        return Poll::Pending;
+                    }
+                    this.write_wait = None;
+                    // Timer completed immediately; yield once via waker to avoid spinning.
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
                 }
-                return Poll::Ready(Err(e));
+                Err(e) => {
+                    if let Some(cb) = this.inner.on_write_err.lock().clone() {
+                        cb(&e);
+                    }
+                    if offset > 0 {
+                        return Poll::Ready(Ok(offset));
+                    }
+                    return Poll::Ready(Err(e));
+                }
             }
-            offset = end;
         }
         Poll::Ready(Ok(buf.len()))
     }
@@ -813,6 +844,7 @@ async fn native_dial_room(
         inner,
         local_addr: "vks-dc:client".to_owned(),
         remote_addr: format!("vks-dc:{discovered_peer}"),
+        write_wait: None,
     })
 }
 
@@ -974,6 +1006,7 @@ impl DcListenerInner {
             inner,
             local_addr: "vks-dc:server".to_owned(),
             remote_addr: format!("vks-dc:{}", hex::encode(sid)),
+            write_wait: None,
         };
         permit.send(conn);
     }

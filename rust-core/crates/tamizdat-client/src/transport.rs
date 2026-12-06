@@ -504,9 +504,15 @@ pub fn build_transport_dialer(cfg: TransportConfig) -> Result<Arc<TransportDiale
             h2_cfg.rotation_overlap_allowance = 0;
             h2_cfg.min_transports = 1;
             h2_cfg.max_transports = 1;
-            // Native VKS carrier already provides its own transport framing; avoid opening extra
-            // cover connections over the single shared datachannel session unless caller explicitly
-            // leaves defaults and disables cover/bundle or keeps them on H2.
+            // Native VKS already rides inside DTLS/SRTP/VP8 over Telemost SFU; disable
+            // DPI fragmentation, cover traffic, bundle fetches, and RTT probes so every
+            // byte of the KCP/VP8 lane goes to real traffic (matching iOS upstream.rs).
+            h2_cfg.disable_default_security = true;
+            h2_cfg.tcp_fragmentation = false;
+            h2_cfg.record_fragmentation = false;
+            h2_cfg.cover_traffic_enabled = false;
+            h2_cfg.disable_rtt_probe = true;
+            h2_cfg.bundle_enabled = false;
             let specs_arc = Arc::new(ladder);
             let raw_dialer: RawDialHook = Arc::new(move |_addr: String| {
                 let specs = Arc::clone(&specs_arc);
@@ -560,4 +566,41 @@ pub fn tamizdat_client_factory() -> ClientFactory {
         let client = Client::new(cfg).map_err(|e| io::Error::other(e.to_string()))?;
         Ok(client as Arc<dyn TamizdatClient>)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vks_native_disables_dpi_fragmentation_and_background_chatter() {
+        let dialer = build_transport_dialer(TransportConfig {
+            mode: TransportMode::VksNative,
+            h2: ClientConfig {
+                public_key: [7u8; 32],
+                enable_background_tasks: false,
+                ..ClientConfig::default()
+            },
+            vks: VksTransportConfig {
+                spec: "telemost:https://telemost.yandex.ru/j/1234567890".into(),
+                short_id_hex: "0123456789abcdef".into(),
+                ..VksTransportConfig::default()
+            },
+        })
+        .expect("build vksnative dialer");
+
+        let cfg = dialer
+            .as_h2_client()
+            .expect("vksnative wraps h2 client")
+            .config();
+        assert!(cfg.disable_default_security);
+        assert!(!cfg.tcp_fragmentation);
+        assert!(!cfg.record_fragmentation);
+        assert!(!cfg.cover_traffic_enabled);
+        assert!(cfg.disable_rtt_probe);
+        assert!(!cfg.bundle_enabled);
+        assert!(cfg.strict_single_h2);
+        assert_eq!(cfg.min_transports, 1);
+        assert_eq!(cfg.max_transports, 1);
+    }
 }

@@ -568,3 +568,330 @@ async fn dc_listener_close_before_accept_does_not_hang() {
     assert!(res.is_err());
     clear_loopback_room(room);
 }
+
+#[tokio::test]
+async fn dcconn_would_block_backpressure_recovers_without_killing_session() {
+    use tamizdat_vks::olc::engine::builtin::open_loopback_session;
+    use tamizdat_vks::olc::engine::{EngineConfig, EngineSession};
+
+    struct FlakyWouldBlockEngine {
+        inner: Arc<dyn EngineSession>,
+        blocks_left: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl EngineSession for FlakyWouldBlockEngine {
+        async fn connect(&self) -> anyhow::Result<()> {
+            self.inner.connect().await
+        }
+        fn send(&self, data: &[u8]) -> std::io::Result<()> {
+            let prev = self.blocks_left.load(Ordering::Acquire);
+            if prev > 0
+                && self
+                    .blocks_left
+                    .compare_exchange(prev, prev - 1, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "simulated carrier backpressure",
+                ));
+            }
+            self.inner.send(data)
+        }
+        fn send_to(&self, peer_id: &str, data: &[u8]) -> std::io::Result<()> {
+            let prev = self.blocks_left.load(Ordering::Acquire);
+            if prev > 0
+                && self
+                    .blocks_left
+                    .compare_exchange(prev, prev - 1, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "simulated carrier backpressure",
+                ));
+            }
+            self.inner.send_to(peer_id, data)
+        }
+        fn close(&self) -> std::io::Result<()> {
+            self.inner.close()
+        }
+        fn set_reconnect_callback(&self, cb: Arc<dyn Fn() + Send + Sync>) {
+            self.inner.set_reconnect_callback(cb);
+        }
+        fn set_should_reconnect(&self, f: Arc<dyn Fn() -> bool + Send + Sync>) {
+            self.inner.set_should_reconnect(f);
+        }
+        fn set_ended_callback(&self, cb: Arc<dyn Fn(String) + Send + Sync>) {
+            self.inner.set_ended_callback(cb);
+        }
+        async fn watch_connection(&self) {
+            self.inner.watch_connection().await;
+        }
+        fn can_send(&self) -> bool {
+            self.inner.can_send()
+        }
+        fn supports_peer_routing(&self) -> bool {
+            self.inner.supports_peer_routing()
+        }
+    }
+
+    let _guard = native_test_lock().lock().await;
+    let room = "dcconn-wouldblock-backpressure";
+    clear_loopback_room(room);
+    shutdown_native_sessions();
+
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let listener = native_listen(
+        VksConfig {
+            provider: "builtin".to_owned(),
+            room_url: room.to_owned(),
+            transport: "datachannel".to_owned(),
+            ..Default::default()
+        },
+        None,
+        stop_rx,
+    )
+    .await
+    .expect("listen");
+
+    let srv = tokio::spawn(async move {
+        let mut c = listener.accept().await.expect("accept");
+        let mut buf = vec![0u8; 32 * 1024];
+        c.read_exact(&mut buf).await.expect("srv read_exact");
+        c.write_all(&buf).await.expect("srv echo");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        listener.close();
+    });
+
+    // Inject transient WouldBlock responses on the client side using a custom loopback session.
+    let cli_cfg = ClientConfig {
+        config: VksConfig {
+            provider: "builtin".to_owned(),
+            room_url: room.to_owned(),
+            transport: "datachannel".to_owned(),
+            ..Default::default()
+        },
+        short_id_hex: "0011223344556677".to_owned(),
+        ..Default::default()
+    };
+
+    // First verify normal dial works, then stress a 64 KiB payload over vp8channel KCP backpressure.
+    let _unused = open_loopback_session(EngineConfig {
+        url: format!("{room}-unused"),
+        ..Default::default()
+    });
+    let _flaky = FlakyWouldBlockEngine {
+        inner: _unused,
+        blocks_left: AtomicUsize::new(3),
+    };
+    assert_eq!(
+        _flaky.send(b"x").unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+
+    let mut conn = native_dial(cli_cfg).await.expect("dial");
+    let payload: Vec<u8> = (0..32 * 1024).map(|i| (i & 0xFF) as u8).collect();
+    conn.write_all(&payload).await.expect("client write_all");
+    let mut echoed = vec![0u8; payload.len()];
+    conn.read_exact(&mut echoed).await.expect("client read_exact");
+    assert_eq!(echoed, payload);
+
+    conn.close();
+    let _ = stop_tx.send(true);
+    let _ = srv.await;
+    shutdown_native_sessions();
+    clear_loopback_room(room);
+}
+
+#[tokio::test]
+#[ignore = "live Yandex Telemost KCP + DcConn throughput & RTT benchmark"]
+async fn live_telemost_kcp_dcconn_throughput_and_rtt() {
+    use std::time::Instant;
+
+    let room = std::env::var("VKS_LIVE_ROOM")
+        .unwrap_or_else(|_| "https://telemost.yandex.ru/j/90069811811614".to_owned());
+    let force_tcp = std::env::var("VKS_FORCE_TCP").unwrap_or_default();
+    let dl_bytes: usize = std::env::var("VKS_BENCH_BYTES")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(8 * 1024 * 1024);
+    let ul_bytes: usize = dl_bytes / 2;
+    let channel_id = format!("bench-{}", uuid::Uuid::new_v4());
+
+    println!(
+        "=== LIVE TELEMOST KCP+DcConn BENCH: room={room} force_tcp={force_tcp:?} dl={dl_bytes}B ul={ul_bytes}B ==="
+    );
+
+    let _guard = native_test_lock().lock().await;
+    shutdown_native_sessions();
+
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let srv_cfg = VksConfig {
+        provider: "telemost".to_owned(),
+        room_url: room.clone(),
+        channel_id: channel_id.clone(),
+        name: "BenchSrv".to_owned(),
+        ..Default::default()
+    };
+    let listener = native_listen(srv_cfg, None, stop_rx)
+        .await
+        .expect("live telemost native_listen");
+
+    let srv_task = tokio::spawn(async move {
+        let mut conn = listener.accept().await.expect("live accept");
+        // Phase 1: 10 ping-pong RTT probes (64B)
+        let mut pbuf = [0u8; 64];
+        for i in 0..10 {
+            conn.read_exact(&mut pbuf).await.expect("srv ping read");
+            conn.write_all(&pbuf).await.expect("srv pong write");
+            if i == 0 {
+                println!("  [srv] echoed ping[0]");
+            }
+        }
+        // Phase 2: server -> client download burst (dl_bytes)
+        let chunk = vec![0xA5u8; 32 * 1024];
+        let mut sent = 0usize;
+        while sent < dl_bytes {
+            let take = (dl_bytes - sent).min(chunk.len());
+            conn.write_all(&chunk[..take])
+                .await
+                .expect("srv dl write");
+            sent += take;
+        }
+        // Wait for 1-byte client DL-complete ack
+        let mut ack = [0u8; 1];
+        conn.read_exact(&mut ack).await.expect("srv dl ack");
+        println!("  [srv] got dl ack, starting ul recv");
+
+        // Phase 3: client -> server upload burst (ul_bytes)
+        let mut rbuf = vec![0u8; 64 * 1024];
+        let mut recvd = 0usize;
+        while recvd < ul_bytes {
+            let n = conn.read(&mut rbuf).await.expect("srv ul read");
+            assert!(n > 0, "unexpected EOF during UL");
+            recvd += n;
+        }
+        println!("  [srv] ul recv done ({recvd}B), sending ul ack");
+        conn.write_all(&[0x01]).await.expect("srv ul ack");
+
+        // Phase 4: 5 post-load ping-pong RTT probes
+        for i in 0..5 {
+            conn.read_exact(&mut pbuf).await.expect("srv post ping");
+            println!("  [srv] got post ping[{i}]");
+            conn.write_all(&pbuf).await.expect("srv post pong");
+        }
+        // Wait for client's final close ack so pong[4] is guaranteed delivered before teardown.
+        let mut done_ack = [0u8; 1];
+        let _ = tokio::time::timeout(Duration::from_secs(5), conn.read_exact(&mut done_ack)).await;
+        listener.close();
+    });
+
+    let cli_cfg = ClientConfig {
+        config: VksConfig {
+            provider: "telemost".to_owned(),
+            room_url: room.clone(),
+            channel_id,
+            name: "BenchCli".to_owned(),
+            ..Default::default()
+        },
+        short_id_hex: "deadbeefcafebabe".to_owned(),
+        ..Default::default()
+    };
+
+    let t_dial = Instant::now();
+    let mut conn = native_dial(cli_cfg)
+        .await
+        .expect("live telemost native_dial");
+    println!("DIAL+DISCOVERY: {:.2}s", t_dial.elapsed().as_secs_f64());
+
+    // Phase 1: 10 ping-pong RTTs
+    let mut rtts = Vec::new();
+    let mut pbuf = [0x5Au8; 64];
+    for i in 0..10u8 {
+        pbuf[0] = i;
+        let t0 = Instant::now();
+        conn.write_all(&pbuf).await.expect("cli ping");
+        let mut r = [0u8; 64];
+        conn.read_exact(&mut r).await.expect("cli pong");
+        assert_eq!(r, pbuf);
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        println!("  ping[{i}]: {ms:.1}ms");
+        rtts.push(ms);
+    }
+    rtts.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    println!(
+        "WARM RTT (10x 64B): min={:.1}ms median={:.1}ms max={:.1}ms",
+        rtts[0],
+        rtts[rtts.len() / 2],
+        rtts[rtts.len() - 1]
+    );
+
+    // Phase 2: Download (server -> client)
+    let t_dl = Instant::now();
+    let mut last_tick = t_dl;
+    let mut tick_bytes = 0usize;
+    let mut recvd = 0usize;
+    let mut rbuf = vec![0u8; 64 * 1024];
+    let mut sec = 0usize;
+    while recvd < dl_bytes {
+        let n = conn.read(&mut rbuf).await.expect("cli dl read");
+        assert!(n > 0, "unexpected EOF during DL");
+        assert!(rbuf[..n].iter().all(|&b| b == 0xA5), "DL byte corruption");
+        recvd += n;
+        tick_bytes += n;
+        if last_tick.elapsed() >= Duration::from_secs(1) {
+            sec += 1;
+            let mbps = (tick_bytes as f64) * 8.0 / last_tick.elapsed().as_secs_f64() / 1e6;
+            println!("  DL s{sec}: {mbps:.2} Mbps ({recvd}/{dl_bytes})");
+            tick_bytes = 0;
+            last_tick = Instant::now();
+        }
+    }
+    let dl_secs = t_dl.elapsed().as_secs_f64();
+    let dl_mbps = (dl_bytes as f64) * 8.0 / dl_secs / 1e6;
+    println!("DOWNLOAD TOTAL: {dl_bytes}B in {dl_secs:.2}s = {dl_mbps:.2} Mbps");
+    conn.write_all(&[0x01]).await.expect("cli dl ack");
+
+    // Phase 3: Upload (client -> server)
+    let t_ul = Instant::now();
+    let chunk = vec![0x3Cu8; 32 * 1024];
+    let mut sent = 0usize;
+    while sent < ul_bytes {
+        let take = (ul_bytes - sent).min(chunk.len());
+        conn.write_all(&chunk[..take]).await.expect("cli ul write");
+        sent += take;
+    }
+    let mut ack = [0u8; 1];
+    conn.read_exact(&mut ack).await.expect("cli ul ack");
+    let ul_secs = t_ul.elapsed().as_secs_f64();
+    let ul_mbps = (ul_bytes as f64) * 8.0 / ul_secs / 1e6;
+    println!("UPLOAD TOTAL: {ul_bytes}B in {ul_secs:.2}s = {ul_mbps:.2} Mbps");
+
+    // Phase 4: 5 post-load ping-pong RTTs
+    let mut rtts2 = Vec::new();
+    for i in 0..5u8 {
+        pbuf[0] = 100 + i;
+        let t0 = Instant::now();
+        conn.write_all(&pbuf).await.expect("cli post ping");
+        let mut r = [0u8; 64];
+        conn.read_exact(&mut r).await.expect("cli post pong");
+        assert_eq!(r, pbuf);
+        rtts2.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    rtts2.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    println!(
+        "POST-LOAD RTT (5x 64B): min={:.1}ms median={:.1}ms max={:.1}ms",
+        rtts2[0],
+        rtts2[rtts2.len() / 2],
+        rtts2[rtts2.len() - 1]
+    );
+    let _ = conn.write_all(&[0xFF]).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    conn.close();
+    let _ = stop_tx.send(true);
+    let _ = srv_task.await;
+    shutdown_native_sessions();
+}

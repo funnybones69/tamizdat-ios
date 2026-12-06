@@ -846,13 +846,20 @@ fn crc32c_go_wire_parity_and_kcp_lane_corruption_drop() {
 
 #[test]
 fn goolom_srtp_replay_window_and_vp8_max_sample_bytes() {
-    use tamizdat_vks::olc::engine::goolom::{GoolomSession, SRTP_REPLAY_PROTECTION_WINDOW};
-    use tamizdat_vks::olc::transport::vp8channel::MAX_SAMPLE_BYTES;
+    use tamizdat_vks::olc::engine::goolom::{
+        GoolomSession, RTP_REORDER_WINDOW, SRTP_REPLAY_PROTECTION_WINDOW,
+    };
+    use tamizdat_vks::olc::transport::vp8channel::{DEFAULT_FPS, KCP_MTU, MAX_SAMPLE_BYTES};
+    use tamizdat_vks::olc::transport::MAX_FPS;
 
     const {
         assert!(SRTP_REPLAY_PROTECTION_WINDOW >= 8_192);
+        assert!(RTP_REORDER_WINDOW >= 256);
+        assert!(MAX_FPS >= 500);
+        assert!(DEFAULT_FPS >= 180);
     }
-    assert_eq!(MAX_SAMPLE_BYTES, 4_600);
+    assert_eq!(KCP_MTU, 1000, "KCP_MTU must remain 1000 for iOS 0.4.444/Go wire compat");
+    assert_eq!(MAX_SAMPLE_BYTES, 11_500);
     // Ensure SettingEngine builder succeeds cleanly for both UDP+TCP and TCP-only modes.
     let _se_default = GoolomSession::build_setting_engine(false);
     let _se_tcp = GoolomSession::build_setting_engine(true);
@@ -1131,4 +1138,292 @@ async fn protect_custom_udp_dns_resolver_handles_compression_and_txid_validation
         .expect("custom UDP DNS resolve");
     assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77))]);
     let _ = srv.await;
+}
+
+#[tokio::test]
+async fn kcp_lane_returns_would_block_instead_of_unbounded_queueing() {
+    use std::io;
+    use tamizdat_vks::olc::transport::common::KcpLane;
+    use tokio::sync::mpsc;
+
+    let (tx, _rx) = mpsc::channel::<Vec<u8>>(32);
+    let lane = KcpLane::start(tx, Arc::new(|_| {}), vec![0xAA; 36], 1000, 64);
+
+    let big = vec![0x5Au8; 10_000];
+    let mut hit_would_block = false;
+    for _ in 0..64 {
+        match lane.send(&big) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                hit_would_block = true;
+                break;
+            }
+            Err(e) => panic!("unexpected error: {e}"),
+        }
+    }
+    assert!(
+        hit_would_block,
+        "KcpLane must return WouldBlock once send window / output queue saturates"
+    );
+    lane.close();
+}
+
+#[tokio::test]
+async fn vp8_transport_skips_periodic_midstream_keyframes_and_honors_pli() {
+    use async_trait::async_trait;
+    use parking_lot::Mutex;
+    use std::io;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tamizdat_vks::olc::engine::{EngineSession, SessionCallbacks};
+    use tamizdat_vks::olc::transport::vp8channel::{self, EPOCH_HDR_LEN};
+    use tamizdat_vks::olc::transport::{TransportConfig, TransportOptions};
+
+    struct MockVideoEngine {
+        cbs: SessionCallbacks,
+        emitted: Mutex<Vec<Vec<u8>>>,
+        closed: AtomicBool,
+    }
+
+    #[async_trait]
+    impl EngineSession for MockVideoEngine {
+        async fn connect(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn send(&self, _data: &[u8]) -> io::Result<()> {
+            Ok(())
+        }
+        fn close(&self) -> io::Result<()> {
+            self.closed.store(true, Ordering::Release);
+            Ok(())
+        }
+        fn set_reconnect_callback(&self, cb: Arc<dyn Fn() + Send + Sync>) {
+            *self.cbs.reconnect_cb.write() = Some(cb);
+        }
+        fn set_should_reconnect(&self, f: Arc<dyn Fn() -> bool + Send + Sync>) {
+            *self.cbs.should_reconnect.write() = Some(f);
+        }
+        fn set_ended_callback(&self, cb: Arc<dyn Fn(String) + Send + Sync>) {
+            *self.cbs.ended_cb.write() = Some(cb);
+        }
+        async fn watch_connection(&self) {}
+        fn can_send(&self) -> bool {
+            !self.closed.load(Ordering::Acquire)
+        }
+        fn write_video_sample(&self, _mime: &str, data: &[u8], _dur: Duration) -> io::Result<()> {
+            if !data.is_empty() {
+                self.emitted.lock().push(data.to_vec());
+            }
+            Ok(())
+        }
+        fn set_video_sample_handler(&self, cb: tamizdat_vks::olc::engine::VideoSampleCallback) {
+            *self.cbs.video_handler.write() = Some(cb);
+        }
+        fn set_pli_callback(&self, cb: Arc<dyn Fn() + Send + Sync>) {
+            *self.cbs.pli_cb.write() = Some(cb);
+        }
+    }
+
+    let eng = Arc::new(MockVideoEngine {
+        cbs: SessionCallbacks::default(),
+        emitted: Mutex::new(Vec::new()),
+        closed: AtomicBool::new(false),
+    });
+
+    let cfg = TransportConfig {
+        provider: "builtin".to_owned(),
+        room_url: "pli-test-room".to_owned(),
+        options: TransportOptions::Vp8(vp8channel::Options {
+            fps: 100,
+            batch_size: 64,
+            auto_confirm_targeted: false,
+        }),
+        engine_override: Some(Arc::clone(&eng) as Arc<dyn EngineSession>),
+        ..Default::default()
+    };
+    let tr = vp8channel::new_transport(cfg).await.expect("vp8 transport");
+
+    // Startup bare keyframe is emitted promptly once can_send() is true.
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let initial_ka = eng
+        .emitted
+        .lock()
+        .iter()
+        .filter(|s| s.len() == EPOCH_HDR_LEN && (s[0] & 0x01) == 0)
+        .count();
+    assert!(initial_ka >= 1, "must emit startup bare keyframe");
+
+    // Deliver one remote keepalive so the transport leaves cold-attach (500ms) into warm state (2000ms),
+    // then wait past KEYFRAME_MIN_COOLDOWN_MS (500ms) before starting active data flow.
+    let token = tamizdat_vks::olc::transport::common::binding_token("", "pli-test-room");
+    let remote_ka = vp8channel::build_epoch_header(token, 0x00AA_BBCC, 0);
+    if let Some(cb) = eng.cbs.video_handler.read().clone() {
+        cb(&remote_ka);
+    }
+    tokio::time::sleep(Duration::from_millis(550)).await;
+    eng.emitted.lock().clear();
+    for _ in 0..8 {
+        tr.send(&[0x42u8; 4000]).expect("send bulk");
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let mid_ka_before_pli = eng
+        .emitted
+        .lock()
+        .iter()
+        .filter(|s| s.len() == EPOCH_HDR_LEN && (s[0] & 0x01) == 0)
+        .count();
+    assert_eq!(
+        mid_ka_before_pli, 0,
+        "must NOT inject unsolicited bare keyframes during active bulk flow"
+    );
+
+    // Wait briefly after the burst stops: writer must emit a trailing 1,142-byte padded interframe
+    // (`0x31` + "OLKB\0\0" + 1100 zero bytes) to flush Yandex Goolom SFU's 1-frame pipeline and
+    // cut post-burst SFU replay PPS by ~20x without injecting a keyframe (0x30).
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let tail_flushes = eng
+        .emitted
+        .lock()
+        .iter()
+        .filter(|s| {
+            s.len() == vp8channel::PADDED_TAIL_FLUSH_LEN
+                && (s[0] & 0x01) == 1
+                && &s[EPOCH_HDR_LEN..EPOCH_HDR_LEN + 6] == b"OLKB\0\0"
+        })
+        .count();
+    assert!(
+        tail_flushes >= 1,
+        "must emit trailing padded 1142B 0x31 OLKB-empty interframe flush after a burst"
+    );
+
+    eng.cbs.fire_pli();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let mid_ka_after_pli = eng
+        .emitted
+        .lock()
+        .iter()
+        .filter(|s| s.len() == EPOCH_HDR_LEN && (s[0] & 0x01) == 0)
+        .count();
+    assert_eq!(
+        mid_ka_after_pli, 1,
+        "RTCP PLI callback must emit exactly one on-demand bare keyframe"
+    );
+
+    let _ = tr.close();
+}
+
+#[test]
+fn batch_kcp_frames_never_double_wraps_existing_olkb_batch() {
+    use tamizdat_vks::olc::transport::common::{batch_kcp_frames, split_batched_kcp};
+    use tamizdat_vks::olc::transport::vp8channel::{
+        build_epoch_header, EPOCH_HDR_LEN, KCP_BATCH_MAGIC,
+    };
+
+    let hdr = build_epoch_header(0x1122_3344, 0x0000_0007, 0);
+    let make_pkt = |payload: &[u8]| {
+        let mut v = hdr.to_vec();
+        v.extend_from_slice(payload);
+        v
+    };
+
+    let mut rest = vec![make_pkt(b"kcp-pkt-2")];
+    let (batched, leftover) = batch_kcp_frames(
+        EPOCH_HDR_LEN,
+        &KCP_BATCH_MAGIC,
+        make_pkt(b"kcp-pkt-1"),
+        &mut rest,
+        16,
+        11_500,
+    );
+    assert!(leftover.is_none());
+    assert!(batched[EPOCH_HDR_LEN..].starts_with(&KCP_BATCH_MAGIC));
+
+    // Re-passing an already-batched OLKB sample alongside a new frame must NEVER double-wrap OLKB.
+    let mut more = vec![make_pkt(b"kcp-pkt-3")];
+    let (retried, retried_leftover) = batch_kcp_frames(
+        EPOCH_HDR_LEN,
+        &KCP_BATCH_MAGIC,
+        batched.clone(),
+        &mut more,
+        16,
+        11_500,
+    );
+    assert_eq!(retried, batched, "existing OLKB batch must pass through verbatim");
+    assert!(retried_leftover.is_none());
+    assert_eq!(more.len(), 1, "unconsumed queued frame must stay untouched in rest");
+
+    let mut decoded = Vec::new();
+    split_batched_kcp(&KCP_BATCH_MAGIC, &retried[EPOCH_HDR_LEN..], |p| {
+        decoded.push(p.to_vec());
+    });
+    assert_eq!(decoded, vec![b"kcp-pkt-1".to_vec(), b"kcp-pkt-2".to_vec()]);
+}
+
+#[tokio::test]
+async fn padded_tail_flush_is_1142_bytes_and_ignored_by_rust_and_legacy_olkb_parsers() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tamizdat_vks::olc::engine::builtin::open_loopback_session;
+    use tamizdat_vks::olc::engine::EngineConfig;
+    use tamizdat_vks::olc::transport::common::{binding_token, split_batched_kcp};
+    use tamizdat_vks::olc::transport::vp8channel::{
+        self, build_padded_tail_flush, parse_epoch_header, EPOCH_HDR_LEN, KCP_BATCH_MAGIC,
+        PADDED_TAIL_FLUSH_LEN,
+    };
+    use tamizdat_vks::olc::transport::{TransportConfig, TransportOptions};
+
+    let token = binding_token("ch-pad", "pad-room");
+    let flush = build_padded_tail_flush(token, 0x0012_3456);
+    assert_eq!(flush.len(), 1_142);
+    assert_eq!(flush.len(), PADDED_TAIL_FLUSH_LEN);
+    assert_eq!(flush[0], 0x31, "must be VP8 interframe (bit 0 set)");
+    assert_eq!(parse_epoch_header(&flush), Some((token, 0x0012_3456, 0)));
+    assert_eq!(&flush[EPOCH_HDR_LEN..EPOCH_HDR_LEN + 4], &KCP_BATCH_MAGIC);
+    assert_eq!(&flush[EPOCH_HDR_LEN + 4..EPOCH_HDR_LEN + 6], &[0x00, 0x00]);
+
+    // 1. Current Rust `split_batched_kcp` must deliver 0 KCP packets.
+    let mut rust_delivered = 0usize;
+    split_batched_kcp(&KCP_BATCH_MAGIC, &flush[EPOCH_HDR_LEN..], |_| {
+        rust_delivered += 1;
+    });
+    assert_eq!(rust_delivered, 0);
+
+    // 2. Exact Go / legacy iOS 0.4.444 `splitBatchedKCP` wire logic (`size == 0 -> return`)
+    //    must also deliver 0 KCP packets with zero CRC failures.
+    let payload = &flush[EPOCH_HDR_LEN..];
+    assert!(payload.len() >= 4 && payload[..4] == KCP_BATCH_MAGIC);
+    let rest = &payload[4..];
+    assert!(rest.len() >= 2);
+    let legacy_size = u16::from_be_bytes([rest[0], rest[1]]) as usize;
+    assert_eq!(legacy_size, 0, "legacy parser must hit `size == 0` early return");
+
+    // 3. End-to-end delivery into a live `Vp8Transport` delivers 0 messages to on_data.
+    let rx_msgs = Arc::new(AtomicUsize::new(0));
+    let rx_cb = Arc::clone(&rx_msgs);
+    let loopback = open_loopback_session(EngineConfig {
+        url: "pad-flush-e2e-room".to_owned(),
+        ..Default::default()
+    });
+    let cfg = TransportConfig {
+        provider: "builtin".to_owned(),
+        channel_id: "ch-pad".to_owned(),
+        room_url: "pad-room".to_owned(),
+        options: TransportOptions::Vp8(vp8channel::Options::default()),
+        on_data: Some(Arc::new(move |_| {
+            rx_cb.fetch_add(1, Ordering::SeqCst);
+        })),
+        engine_override: Some(loopback),
+        ..Default::default()
+    };
+    let tr = vp8channel::new_transport(cfg).await.expect("vp8 transport");
+    let sender = open_loopback_session(EngineConfig {
+        url: "pad-flush-e2e-room".to_owned(),
+        ..Default::default()
+    });
+    sender.connect().await.expect("sender connect");
+    sender
+        .write_video_sample("video/VP8", &flush, Duration::ZERO)
+        .expect("send padded flush");
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(rx_msgs.load(Ordering::SeqCst), 0, "padded tail flush must deliver 0 KCP messages");
+    let _ = sender.close();
+    let _ = tr.close();
 }

@@ -50,7 +50,7 @@ pub use policy::{
 pub use selective::{
     fallback_uses_tunnel, is_command_not_found, nft_interface_expr, nft_network_expr,
     nft_rule_lines, render_selective_nft_config, render_selective_nft_config_active,
-    simple_nft_config, ChinaDnsUpdateHook, CommandError, CommandRunner, SelectiveRouteController,
-    SwappableFakeDnsServer, SystemCommandRunner, LOCAL_NFT_TABLE, LOCAL_PRIORITY, LOCAL_RULE_MARK,
-    LOCAL_TABLE_ID,
+    simple_nft_config, ChinaDnsUpdateHook, CommandError, CommandRunner, NftElementBatcher,
+    SelectiveRouteController, SwappableFakeDnsServer, SwappableRealDnsServer, SystemCommandRunner,
+    LOCAL_NFT_TABLE, LOCAL_PRIORITY, LOCAL_RULE_MARK, LOCAL_TABLE_ID,
 };

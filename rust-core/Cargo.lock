@@ -2276,15 +2276,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rustls-pemfile"
-version = "2.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dce314e5fee3f39953d46bb63bb8a46d40c2f8fb7cc5a3b6cab2bde9721d6e50"
-dependencies = [
- "rustls-pki-types",
-]
-
-[[package]]
 name = "rustls-pki-types"
 version = "1.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2770,18 +2761,13 @@ dependencies = [
  "hex",
  "libc",
  "parking_lot",
- "rcgen",
- "rusqlite",
  "rustls",
  "rustls-pki-types",
  "serde",
  "serde_json",
- "smoltcp",
- "tamizdat-auth",
  "tamizdat-client",
  "tamizdat-core",
  "tamizdat-h2",
- "tamizdat-server",
  "tamizdat-tun",
  "tamizdat-vks",
  "tempfile",
@@ -2790,7 +2776,6 @@ dependencies = [
  "tracing",
  "url",
  "webpki-roots 0.26.11",
- "x25519-dalek",
 ]
 
 [[package]]
@@ -2824,47 +2809,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tamizdat-server"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "bytes",
- "clap",
- "h2",
- "hex",
- "http",
- "ipnet",
- "lru",
- "parking_lot",
- "pin-project-lite",
- "rand 0.8.8",
- "rcgen",
- "rusqlite",
- "rustls",
- "rustls-pemfile",
- "rustls-pki-types",
- "serde",
- "serde_json",
- "tamizdat-auth",
- "tamizdat-client",
- "tamizdat-core",
- "tamizdat-fakeip",
- "tamizdat-h2",
- "tamizdat-routing",
- "tamizdat-tlshand",
- "tamizdat-tun",
- "tamizdat-vks",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tokio-rustls",
- "tracing",
- "tracing-subscriber",
- "url",
-]
-
-[[package]]
 name = "tamizdat-tlshand"
 version = "0.1.0"
 dependencies = [
@@ -2879,44 +2823,6 @@ dependencies = [
  "thiserror 2.0.21",
  "time 0.3.55",
  "x509-parser 0.6.5",
-]
-
-[[package]]
-name = "tamizdat-tools"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "bytes",
- "clap",
- "hex",
- "http",
- "http-body-util",
- "hyper",
- "hyper-util",
- "libc",
- "parking_lot",
- "rand 0.8.8",
- "rcgen",
- "rustls",
- "rustls-pki-types",
- "serde",
- "serde_json",
- "sha2",
- "tamizdat-auth",
- "tamizdat-client",
- "tamizdat-core",
- "tamizdat-h2",
- "tamizdat-routing",
- "tamizdat-tlshand",
- "tamizdat-vks",
- "tempfile",
- "tokio",
- "tokio-rustls",
- "tracing",
- "tracing-subscriber",
- "url",
- "webpki-roots 0.26.11",
 ]
 
 [[package]]

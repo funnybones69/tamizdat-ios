@@ -19,7 +19,7 @@ use tamizdat_core::traits::{AsyncDialer, AsyncPacketConn, AsyncStream};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::time::{sleep, timeout};
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use super::options::{
     AsyncDialerAdapter, FlowMetadata, FlowRequest, NetworkKind, Options, RequestProxyClient,
@@ -251,6 +251,8 @@ pub struct NativeDialer {
     dial_retries: AtomicU64,
     active_evictions: AtomicU64,
     noisy_throttles: AtomicU64,
+    last_retry_sample: Mutex<Option<String>>,
+    last_exhaust_log: Mutex<Option<Instant>>,
     stopped: AtomicBool,
     stop_notify: Notify,
 }
@@ -312,6 +314,8 @@ impl NativeDialer {
             dial_retries: AtomicU64::new(0),
             active_evictions: AtomicU64::new(0),
             noisy_throttles: AtomicU64::new(0),
+            last_retry_sample: Mutex::new(None),
+            last_exhaust_log: Mutex::new(None),
             stopped: AtomicBool::new(false),
             stop_notify: Notify::new(),
         });
@@ -530,6 +534,7 @@ impl NativeDialer {
                 }
             }
             self.dial_retries.fetch_add(1, Ordering::Relaxed);
+            *self.last_retry_sample.lock() = Some(format!("tcp {dest}: {last_err}"));
             let backoff = Duration::from_millis(50u64 << attempt);
             if let Some(dl) = deadline {
                 let Some(rem) = dl.checked_duration_since(Instant::now()) else {
@@ -547,6 +552,17 @@ impl NativeDialer {
                 }
             }
             sleep(backoff).await;
+        }
+        {
+            let now = Instant::now();
+            let mut last = self.last_exhaust_log.lock();
+            if last
+                .map(|t| now.saturating_duration_since(t) >= Duration::from_secs(2))
+                .unwrap_or(true)
+            {
+                *last = Some(now);
+                warn!("TCP dial {dest} failed after retries: {last_err}");
+            }
         }
         Err(last_err)
     }
@@ -636,6 +652,8 @@ impl NativeDialer {
                 }
             }
             self.dial_retries.fetch_add(1, Ordering::Relaxed);
+            *self.last_retry_sample.lock() =
+                Some(format!("udp {}: {last_err}", meta.destination_string()));
             sleep(Duration::from_millis(50u64 << attempt)).await;
         }
         self.udp_dropped.fetch_add(1, Ordering::Relaxed);
@@ -1257,10 +1275,18 @@ async fn summary_loop(weak: Weak<NativeDialer>) {
         last_udp = udp;
         last_v6 = v6;
         last_retries = retries;
-        if d_udp > 0 || d_v6 > 0 || d_retries > 0 {
+        let retry_sample = dialer.last_retry_sample.lock().take();
+        if d_retries > 0 {
+            let active_now = dialer.active_conns.lock().len();
+            let sample = retry_sample.as_deref().unwrap_or("unknown");
             info!(
-                "dropped {} UDP/junk {} IPv6 flows; {} dials retried after transient transport failure (last {:?})",
-                d_udp, d_v6, d_retries, DIALER_METRICS_INTERVAL
+                "dropped {} UDP/junk {} IPv6 flows; {} dials retried after transient transport failure (last {:?}, active={}, sample={:?})",
+                d_udp, d_v6, d_retries, DIALER_METRICS_INTERVAL, active_now, sample
+            );
+        } else if d_udp > 0 || d_v6 > 0 {
+            info!(
+                "dropped {} UDP/junk {} IPv6 flows (last {:?})",
+                d_udp, d_v6, DIALER_METRICS_INTERVAL
             );
         }
     }

@@ -351,6 +351,10 @@ mod platform {
             return Err(io::Error::other(format!("assign tun IP: {out}")));
         }
         state.lock().assigned_tun_ip = true;
+        info!(
+            "auto-route: assigned {}/{} to {:?}",
+            cfg.tun_ip, cfg.tun_prefix, cfg.tun_alias
+        );
 
         let if_idx = match interface_index(&cfg.tun_alias) {
             Ok(i) => i,
@@ -395,6 +399,9 @@ mod platform {
                 )));
             }
             state.lock().added_default_route = true;
+            info!(
+                "auto-route: default 0.0.0.0/0 via TUN ifIndex={if_idx} gw={tun_gateway}"
+            );
 
             if !cfg.bypass_hosts.is_empty() && !cfg.selective_refresh.is_zero() {
                 let st = Arc::clone(&state);
@@ -411,6 +418,10 @@ mod platform {
                 }));
             }
         } else {
+            info!(
+                "auto-route: selective mode — default route untouched, {} hostnames in scope",
+                cfg.selective_hosts.len()
+            );
             let _ = refresh_selective_routes(&state);
             if !cfg.selective_refresh.is_zero() {
                 let st = Arc::clone(&state);
@@ -724,7 +735,8 @@ mod platform {
     }
 
     fn snapshot_default_route() -> io::Result<DefaultRouteSnapshot> {
-        let ps_cmd = "Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' \
+        let ps_cmd = "[Console]::OutputEncoding = [Text.Encoding]::UTF8; \
+            Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' \
             | Where-Object { $_.NextHop -ne '0.0.0.0' } \
             | Sort-Object RouteMetric \
             | Select-Object -First 1 -Property NextHop,InterfaceAlias,RouteMetric \

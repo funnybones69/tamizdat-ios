@@ -209,23 +209,46 @@ final class VPNProfileStore {
 
     @discardableResult
     private func ensureProfile(configBlob: String, engineConfigBlob: String, serverIP: String?) async throws -> NETunnelProviderManager {
-        let manager: NETunnelProviderManager
-        if let existingManager = await currentManager() {
-            manager = existingManager
-        } else {
-            manager = NETunnelProviderManager()
+        var lastError: Error?
+        for attempt in 0..<2 {
+            // Always fetch a fresh manager from nesessionmanager before saving
+            // (never reuse cachedManager here, as iOS invalidates generations on
+            // reinstall / Settings edits / permission prompts and throws
+            // NEVPNError.configurationStale).
+            let manager: NETunnelProviderManager
+            if let existingManager = try await loadExistingManager() {
+                try await load(existingManager)
+                manager = existingManager
+            } else {
+                manager = NETunnelProviderManager()
+            }
+            configure(manager, configBlob: configBlob, engineConfigBlob: engineConfigBlob, serverIP: serverIP)
+            do {
+                try await save(manager)
+                try await load(manager)
+                // Save can succeed but trigger NEVPNConfigurationChange, which our
+                // observer reacts to by clearing the cache. Re-pin the saved
+                // manager here so subsequent currentManager() calls don't roundtrip
+                // to nesessionmanager again.
+                cacheLock.lock()
+                cachedManager = manager
+                cacheLock.unlock()
+                return manager
+            } catch {
+                lastError = error
+                let nsError = error as NSError
+                let isStale = nsError.domain == NEVPNErrorDomain && nsError.code == NEVPNError.configurationStale.rawValue
+                if isStale && attempt == 0 {
+                    SamizdatAddLog("warn: VPN configuration was stale on save, reloading preferences and retrying once")
+                    cacheLock.lock()
+                    cachedManager = nil
+                    cacheLock.unlock()
+                    continue
+                }
+                throw error
+            }
         }
-        configure(manager, configBlob: configBlob, engineConfigBlob: engineConfigBlob, serverIP: serverIP)
-        try await save(manager)
-        try await load(manager)
-        // Save can succeed but trigger NEVPNConfigurationChange, which our
-        // observer reacts to by clearing the cache. Re-pin the saved
-        // manager here so subsequent currentManager() calls don't roundtrip
-        // to nesessionmanager again.
-        cacheLock.lock()
-        cachedManager = manager
-        cacheLock.unlock()
-        return manager
+        throw lastError ?? NSError(domain: NEVPNErrorDomain, code: NEVPNError.configurationStale.rawValue)
     }
 
     private func configure(_ manager: NETunnelProviderManager, configBlob: String, engineConfigBlob: String, serverIP: String?) {

@@ -757,3 +757,99 @@ async fn localtun_client_fakeip_recovery_direct_udp_translation_and_manager_reco
     mgr.close().await.unwrap();
     assert_eq!(current_local_tun_expvar_json()["state"], "disabled");
 }
+
+struct SerializedNftProbeRunner {
+    inflight: std::sync::atomic::AtomicUsize,
+    max_inflight: std::sync::atomic::AtomicUsize,
+    calls: Mutex<Vec<String>>,
+}
+
+impl SerializedNftProbeRunner {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inflight: std::sync::atomic::AtomicUsize::new(0),
+            max_inflight: std::sync::atomic::AtomicUsize::new(0),
+            calls: Mutex::new(Vec::new()),
+        })
+    }
+}
+
+#[async_trait]
+impl CommandRunner for SerializedNftProbeRunner {
+    async fn run(
+        &self,
+        stdin: Option<&[u8]>,
+        program: &str,
+        args: &[&str],
+    ) -> Result<String, CommandError> {
+        let cur = self.inflight.fetch_add(1, Ordering::SeqCst) + 1;
+        self.max_inflight.fetch_max(cur, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        self.inflight.fetch_sub(1, Ordering::SeqCst);
+        let payload = format!(
+            "{program} {}::{}",
+            args.join(" "),
+            stdin
+                .map(|b| String::from_utf8_lossy(b).into_owned())
+                .unwrap_or_default()
+        );
+        self.calls.lock().push(payload);
+        Ok(String::new())
+    }
+}
+
+#[tokio::test]
+async fn nft_element_batcher_serializes_coalesces_and_deduplicates() {
+    use std::net::IpAddr;
+    use tamizdat_tun::localtun::NftElementBatcher;
+
+    let probe = SerializedNftProbeRunner::new();
+    let batcher = Arc::new(NftElementBatcher::start(probe.clone()));
+
+    // Seed an already-known warm-up entry; populating it must skip nft completely.
+    let seeded = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1));
+    batcher.seed_known([(3usize, seeded, 300u32)]);
+    batcher.populate(&[3], &[(seeded, 300)]).await;
+    assert_eq!(probe.calls.lock().len(), 0);
+
+    // Fire 16 concurrent distinct populate requests; worker must serialize (max_inflight == 1)
+    // and coalesce concurrent arrivals into far fewer nft invocations (<= 3).
+    let mut handles = Vec::new();
+    for i in 10u8..26u8 {
+        let b = Arc::clone(&batcher);
+        handles.push(tokio::spawn(async move {
+            let ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, i));
+            b.populate(&[3, 5], &[(ip, 300)]).await;
+        }));
+    }
+    for h in handles {
+        h.await.unwrap();
+    }
+    assert_eq!(probe.max_inflight.load(Ordering::SeqCst), 1);
+    let call_count_after_burst = probe.calls.lock().len();
+    assert!(
+        (1..=3).contains(&call_count_after_burst),
+        "expected coalesced nft calls in 1..=3, got {call_count_after_burst}"
+    );
+    let combined = probe.calls.lock().join("\n");
+    for i in 10u8..26u8 {
+        let needle = format!("198.51.100.{i} timeout 300s");
+        assert!(combined.contains(&needle), "missing {needle} in {combined}");
+    }
+
+    // Repeat the same IPs immediately: dedup cache must suppress all nft calls.
+    for i in 10u8..26u8 {
+        let ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, i));
+        batcher.populate(&[3, 5], &[(ip, 300)]).await;
+    }
+    assert_eq!(probe.calls.lock().len(), call_count_after_burst);
+
+    // Clearing cache forces re-insertion on next populate.
+    batcher.clear_cache();
+    batcher
+        .populate(&[3], &[(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)), 300)])
+        .await;
+    assert_eq!(probe.calls.lock().len(), call_count_after_burst + 1);
+
+    batcher.close();
+}

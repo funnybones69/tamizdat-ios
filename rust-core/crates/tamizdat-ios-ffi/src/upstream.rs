@@ -475,14 +475,23 @@ impl SwitchableUpstream {
             .map_err(|e| format!("vks native config: {e}"))?;
         client_cfg.server_addr = "vks-dc:443".to_string();
         client_cfg.master_short_id = short_id;
-        client_cfg.h2_config = H2ClientConfig::low_memory();
+        // Match main iOS H2 windows (2 MiB conn / 512 KiB stream / 32 KiB frame) so
+        // single-flow Telemost streams can exceed 10+ Mbps cleanly while staying well
+        // inside the 50 MiB NE jetsam budget.
+        let mut h2_cfg = H2ClientConfig::low_memory();
+        h2_cfg.initial_connection_window_size = 2 << 20;
+        h2_cfg.initial_stream_window_size = 512 << 10;
+        h2_cfg.max_frame_size = 32 << 10;
+        client_cfg.h2_config = h2_cfg;
         client_cfg.strict_single_h2 = true;
         client_cfg.disable_rtt_probe = true;
         client_cfg.min_transports = 1;
         client_cfg.max_transports = 1;
         client_cfg.rotation_overlap_allowance = 0;
         client_cfg.disable_default_security = true;
-        client_cfg.tcp_fragmentation = true;
+        // Native VKS already rides inside DTLS/SRTP/VP8 over Telemost SFU; disable
+        // ClientHello TCP fragmentation delays and inner H2 record fragmentation.
+        client_cfg.tcp_fragmentation = false;
         client_cfg.record_fragmentation = false;
         client_cfg.cover_traffic_enabled = false;
         client_cfg.bundle_enabled = false;
