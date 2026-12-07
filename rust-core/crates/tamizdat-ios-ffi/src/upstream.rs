@@ -262,6 +262,8 @@ struct VksNativeState {
     client: Arc<Client>,
     short_id_hex: String,
     specs: String,
+    wake_dns: String,
+    wake_zone: String,
 }
 
 /// Hot-swappable upstream manager shared by `smoltcp` `NativeDialer`, `PingProber`,
@@ -475,13 +477,13 @@ impl SwitchableUpstream {
             .map_err(|e| format!("vks native config: {e}"))?;
         client_cfg.server_addr = "vks-dc:443".to_string();
         client_cfg.master_short_id = short_id;
-        // Match main iOS H2 windows (2 MiB conn / 512 KiB stream / 32 KiB frame) so
-        // single-flow Telemost streams can exceed 10+ Mbps cleanly while staying well
-        // inside the 50 MiB NE jetsam budget.
+        // Keep VKS H2 windows balanced for Apple's 50 MiB NE jetsam budget:
+        // 1 MiB conn / 256 KiB stream / 16 KiB frame still sustains 17+ Mbps per
+        // stream at 120 ms RTT while cutting in-flight heap in half vs desktop.
         let mut h2_cfg = H2ClientConfig::low_memory();
-        h2_cfg.initial_connection_window_size = 2 << 20;
-        h2_cfg.initial_stream_window_size = 512 << 10;
-        h2_cfg.max_frame_size = 32 << 10;
+        h2_cfg.initial_connection_window_size = 1 << 20;
+        h2_cfg.initial_stream_window_size = 256 << 10;
+        h2_cfg.max_frame_size = 16 << 10;
         client_cfg.h2_config = h2_cfg;
         client_cfg.strict_single_h2 = true;
         client_cfg.disable_rtt_probe = true;
@@ -506,28 +508,25 @@ impl SwitchableUpstream {
         let new_client =
             Client::new(client_cfg).map_err(|e| format!("vks native Client::new: {e}"))?;
 
-        let (old_client, should_shutdown_sessions) = {
+        let old_client = {
             let mut slot = self.vks_native.lock();
             let prev = slot.replace(VksNativeState {
                 client: new_client,
                 short_id_hex: short_id_hex.trim().to_string(),
                 specs: specs.trim().to_string(),
+                wake_dns: wake_dns.trim().to_string(),
+                wake_zone: wake_zone.trim().to_string(),
             });
             self.vks_carrier_ready_at_nanos
                 .store(now_unix_nanos(), Ordering::Relaxed);
-            match prev {
-                Some(p) => {
-                    let changed = p.short_id_hex != short_id_hex.trim() || p.specs != specs.trim();
-                    (Some(p.client), changed)
-                }
-                None => (None, false),
-            }
+            prev.map(|p| p.client)
         };
 
         if let Some(old) = old_client {
             old.close();
-        }
-        if should_shutdown_sessions {
+            // Always tear down cached WebRTC/Goolom room sessions whenever the VKS
+            // client is rebuilt (e.g. Wi-Fi <-> Cellular path change or rewire), even
+            // when specs/shortid did not change, so dead interface sockets never linger.
             shutdown_native_sessions();
         }
         append_log(&format!(
@@ -536,6 +535,37 @@ impl SwitchableUpstream {
             short_id_hex.trim()
         ));
         Ok(())
+    }
+
+    /// Tears down a stalled native VKS room session and cleanly re-arms the VKS client
+    /// from its last active configuration without disturbing the TUN interface.
+    pub fn recover_stalled_vks(&self, reason: &str) -> bool {
+        let params = {
+            let slot = self.vks_native.lock();
+            slot.as_ref().map(|s| {
+                (
+                    s.specs.clone(),
+                    s.short_id_hex.clone(),
+                    s.wake_dns.clone(),
+                    s.wake_zone.clone(),
+                )
+            })
+        };
+        let Some((specs, short_id_hex, wake_dns, wake_zone)) = params else {
+            return false;
+        };
+        append_log(&format!(
+            "warn: [vks-native] recovering stalled Telemost carrier ({reason})"
+        ));
+        self.flows.close_all(reason);
+        shutdown_native_sessions();
+        match self.start_vks_native(&specs, &short_id_hex, &wake_dns, &wake_zone) {
+            Ok(()) => true,
+            Err(e) => {
+                append_log(&format!("warn: [vks-native] recovery re-arm failed: {e}"));
+                false
+            }
+        }
     }
 
     /// Stops the native VKS transport and tears down cached room sessions.

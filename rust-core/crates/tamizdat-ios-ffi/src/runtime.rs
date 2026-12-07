@@ -314,10 +314,11 @@ impl IosCoreRuntime {
             name: tun_dev.name().to_string(),
             mtu: effective_mtu,
             debug: verbose_flow_logs(),
-            // iOS 50 MiB jetsam budget: 128 KiB TCP rx/tx windows keep high-bitrate
-            // video smooth while staying well inside ~25-30 MiB total RSS.
-            tcp_receive_buffer_size: 128 * 1024,
-            tcp_send_buffer_size: 128 * 1024,
+            // iOS 50 MiB jetsam budget: 64 KiB TCP rx/tx buffers cut peak multi-flow
+            // heap in half (50 flows = 6.4 MiB vs 12.8 MiB) and curb Apple malloc
+            // fragmentation while keeping 10+ Mbps throughput intact.
+            tcp_receive_buffer_size: 64 * 1024,
+            tcp_send_buffer_size: 64 * 1024,
             tun_ip: parsed.tun_ip.clone(),
             tun_prefix: parsed.tun_prefix,
             auto_route: false,
@@ -421,6 +422,16 @@ impl IosCoreRuntime {
             .upstream
             .flows()
             .close_all("memory pressure / explicit");
+        if n == 0 && self.upstream.upstream_mode() == UpstreamMode::Vks {
+            // If critical memory pressure fired with zero active user flows, any
+            // retained footprint belongs to the idle VKS/WebRTC session; recycle it
+            // cleanly rather than looping no-op nuclear closes until Jetsam kills us.
+            let _guard = self.tokio_rt.enter();
+            let _ = self
+                .upstream
+                .recover_stalled_vks("memory pressure with 0 flows");
+        }
+        release_os_memory();
         n.min(i32::MAX as u64) as i32
     }
 
@@ -694,5 +705,21 @@ fn darwin_phys_footprint_bytes() -> Option<u64> {
         Some(info.phys_footprint)
     } else {
         None
+    }
+}
+
+/// Hints the Darwin allocator to immediately purge freed pages from malloc zones back to XNU
+/// so `phys_footprint` drops right after nuclear flow close or VKS session teardown.
+fn release_os_memory() {
+    #[cfg(any(target_os = "ios", target_os = "macos"))]
+    {
+        extern "C" {
+            fn malloc_zone_pressure_relief(zone: *mut c_void, goal: usize) -> usize;
+        }
+        // SAFETY: Passing `NULL` zone + `goal = 0` is Apple's documented `<malloc/malloc.h>`
+        // contract to relieve pressure across all malloc zones as aggressively as possible.
+        unsafe {
+            let _ = malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+        }
     }
 }

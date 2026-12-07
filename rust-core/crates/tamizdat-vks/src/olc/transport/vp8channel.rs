@@ -99,6 +99,19 @@ fn resolved_key_ms() -> u64 {
     env_u64("VKS_VP8_KEYMS").unwrap_or(0)
 }
 
+#[cfg(target_os = "ios")]
+const DATA_OUT_QUEUE_CAP: usize = 256;
+#[cfg(not(target_os = "ios"))]
+const DATA_OUT_QUEUE_CAP: usize = 1024;
+#[cfg(target_os = "ios")]
+const CTRL_OUT_QUEUE_CAP: usize = 64;
+#[cfg(not(target_os = "ios"))]
+const CTRL_OUT_QUEUE_CAP: usize = 512;
+#[cfg(target_os = "ios")]
+const DGRAM_OUT_QUEUE_CAP: usize = 128;
+#[cfg(not(target_os = "ios"))]
+const DGRAM_OUT_QUEUE_CAP: usize = 1024;
+
 pub const KCP_BATCH_MAGIC: [u8; 4] = *b"OLKB";
 pub const DATAGRAM_MAGIC: [u8; 4] = *b"OLUD";
 pub const DATAGRAM_BATCH_MAGIC: [u8; 4] = *b"OLUB";
@@ -366,9 +379,9 @@ pub async fn new_transport(cfg: TransportConfig) -> anyhow::Result<Arc<dyn Trans
     let local_epoch = random_epoch();
     let server_mode = cfg.on_peer_data.is_some();
 
-    let (data_out_tx, data_out_rx) = mpsc::channel::<Vec<u8>>(1024);
-    let (ctrl_out_tx, ctrl_out_rx) = mpsc::channel::<Vec<u8>>(512);
-    let (dgram_out_tx, dgram_out_rx) = mpsc::channel::<Vec<u8>>(1024);
+    let (data_out_tx, data_out_rx) = mpsc::channel::<Vec<u8>>(DATA_OUT_QUEUE_CAP);
+    let (ctrl_out_tx, ctrl_out_rx) = mpsc::channel::<Vec<u8>>(CTRL_OUT_QUEUE_CAP);
+    let (dgram_out_tx, dgram_out_rx) = mpsc::channel::<Vec<u8>>(DGRAM_OUT_QUEUE_CAP);
 
     let on_data_cb = cfg.on_data.clone();
     let data_cb: KcpDataCallback = Arc::new(move |msg| {
@@ -959,6 +972,9 @@ impl Transport for Vp8Transport {
                 p.control.close();
             }
             self.peers.lock().clear();
+            *self.on_control_data.write() = None;
+            *self.on_control_peer_data.write() = None;
+            *self.sample_sink.write() = None;
             let _ = self.session.close();
         }
         Ok(())

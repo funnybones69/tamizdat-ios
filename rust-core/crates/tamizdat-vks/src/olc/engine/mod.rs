@@ -187,6 +187,16 @@ impl SessionCallbacks {
             }
         }
     }
+
+    /// Drops all registered callback closures to break strong `Arc` reference cycles
+    /// between sessions, transports, and connection caches upon close/drop.
+    pub fn clear(&self) {
+        *self.reconnect_cb.write() = None;
+        *self.should_reconnect.write() = None;
+        *self.ended_cb.write() = None;
+        *self.video_handler.write() = None;
+        *self.pli_cb.write() = None;
+    }
 }
 
 type EngineFactory =

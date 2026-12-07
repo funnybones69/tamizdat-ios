@@ -61,6 +61,9 @@ pub const MAX_DATACHANNEL_MESSAGE: usize = 12_288;
 /// Matches the default WebRTC NACK generator window (8192 packets) so retransmitted RTP packets
 /// are never dropped by SRTP replay protection as duplicates.
 pub const SRTP_REPLAY_PROTECTION_WINDOW: usize = 8_192;
+#[cfg(target_os = "ios")]
+pub const RTP_REORDER_WINDOW: usize = 128;
+#[cfg(not(target_os = "ios"))]
 pub const RTP_REORDER_WINDOW: usize = 256;
 pub const RTP_REORDER_HOLE_WAIT: Duration = Duration::from_millis(100);
 pub const MAX_ASSEMBLED_FRAME_SIZE: usize = 64 * 1024;
@@ -69,7 +72,23 @@ const APP_PING_INTERVAL: Duration = Duration::from_secs(5);
 const WS_PING_INTERVAL: Duration = Duration::from_secs(30);
 const WS_READ_TIMEOUT: Duration = Duration::from_secs(60);
 const WS_TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(target_os = "ios")]
+const TX_QUEUE_CAPACITY: usize = 128;
+#[cfg(not(target_os = "ios"))]
 const TX_QUEUE_CAPACITY: usize = 1024;
+#[cfg(target_os = "ios")]
+const RTP_READER_QUEUE_CAPACITY: usize = 128;
+#[cfg(not(target_os = "ios"))]
+const RTP_READER_QUEUE_CAPACITY: usize = 512;
+/// `NackResponder` retains `1 << log2_size` full RTP packets in memory per video sender.
+/// Default `interceptor` `13` (8,192 packets ≈ 10 MiB/session) is fatal on iOS's 50 MiB
+/// NetworkExtension jetsam cap. `8` (256 pkts ≈ 300 KiB) covers >2x in-flight packets at
+/// 10+ Mbps / 120 ms RTT on iOS, while `10` (1,024 pkts ≈ 1.2 MiB) saves ~9 MiB/session
+/// on servers and desktops with zero throughput impact.
+#[cfg(target_os = "ios")]
+const NACK_RESPONDER_LOG2_SIZE: u8 = 8;
+#[cfg(not(target_os = "ios"))]
+const NACK_RESPONDER_LOG2_SIZE: u8 = 10;
 
 #[derive(Debug)]
 struct VideoWriteItem {
@@ -631,7 +650,9 @@ impl GoolomSession {
             },
             RTPCodecType::Video,
         );
-        registry.add(Box::new(NackResponder::builder()));
+        registry.add(Box::new(
+            NackResponder::builder().with_log2_size(NACK_RESPONDER_LOG2_SIZE),
+        ));
         registry = configure_rtcp_reports(registry);
         // Enable both TWCC sender header extension and receiver reports (Goolom publisherSdpAnswer
         // negotiates `extmap:4 transport-wide-cc-extensions-01` + `rtcp-fb:96 transport-cc`).
@@ -949,7 +970,7 @@ impl EngineSession for GoolomSession {
                     tasks.lock().push(drain_h);
                     return;
                 }
-                let (rtp_tx, mut rtp_rx) = mpsc::channel::<RtpPacket>(512);
+                let (rtp_tx, mut rtp_rx) = mpsc::channel::<RtpPacket>(RTP_READER_QUEUE_CAPACITY);
                 let closed_rx = Arc::clone(&closed);
                 // `TrackRemote::read_rtp()` is not cancel-safe: keep it in a dedicated task
                 // and perform hole-expiry `tokio::select!` on the cancel-safe `mpsc::Receiver`.
@@ -1051,13 +1072,15 @@ impl EngineSession for GoolomSession {
                 }
                 RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed => {
                     sub_flag.store(false, Ordering::Release);
-                    if !pub_flag_for_sub.load(Ordering::Acquire) {
-                        let was_closed = closed_sub.swap(true, Ordering::AcqRel);
-                        notify_sub.notify_waiters();
-                        ready_sub.notify_waiters();
-                        if !was_closed {
-                            cbs_sub.fire_reconnect();
-                        }
+                    // Duplex VP8 tunnel requires both subscriber and publisher legs; if either
+                    // reaches terminal Failed/Closed, tear down immediately instead of hanging
+                    // half-dead until WS timeout.
+                    let _ = &pub_flag_for_sub;
+                    let was_closed = closed_sub.swap(true, Ordering::AcqRel);
+                    notify_sub.notify_waiters();
+                    ready_sub.notify_waiters();
+                    if !was_closed {
+                        cbs_sub.fire_reconnect();
                     }
                 }
                 _ => {}
@@ -1082,13 +1105,12 @@ impl EngineSession for GoolomSession {
                 }
                 RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed => {
                     pub_flag.store(false, Ordering::Release);
-                    if !sub_flag_for_pub.load(Ordering::Acquire) {
-                        let was_closed = closed_pub.swap(true, Ordering::AcqRel);
-                        notify_pub.notify_waiters();
-                        ready_pub.notify_waiters();
-                        if !was_closed {
-                            cbs_pub.fire_reconnect();
-                        }
+                    let _ = &sub_flag_for_pub;
+                    let was_closed = closed_pub.swap(true, Ordering::AcqRel);
+                    notify_pub.notify_waiters();
+                    ready_pub.notify_waiters();
+                    if !was_closed {
+                        cbs_pub.fire_reconnect();
                     }
                 }
                 _ => {}
@@ -1570,6 +1592,7 @@ impl EngineSession for GoolomSession {
             }
             self.closed_notify.notify_waiters();
             self.callbacks.fire_ended("closed");
+            self.callbacks.clear();
         }
         Ok(())
     }
@@ -1618,6 +1641,7 @@ impl Drop for GoolomSession {
         *self.ws_tx.write() = None;
         *self.dc_tx.write() = None;
         *self.video_tx.write() = None;
+        self.callbacks.clear();
         for h in self.tasks.lock().drain(..) {
             h.abort();
         }

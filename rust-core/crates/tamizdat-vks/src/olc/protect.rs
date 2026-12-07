@@ -292,23 +292,52 @@ impl Resolve for UdpDnsResolver {
     }
 }
 
-/// Builds a `reqwest::Client` configured with optional custom UDP DNS resolver, proxy, and timeouts.
+/// Builds (or returns a cached) `reqwest::Client` configured with optional custom UDP DNS
+/// resolver, proxy, and timeouts. Caching avoids re-allocating a full TLS root store +
+/// hyper connection pool (~1-2 MiB) on every Telemost session reconnect.
 pub fn build_http_client(opts: &NetOptions) -> reqwest::Client {
+    use parking_lot::Mutex;
+    use std::collections::HashMap;
+    use std::sync::OnceLock;
+
+    type ClientCacheKey = (String, String, u16, u64);
+    type ClientCache = Mutex<HashMap<ClientCacheKey, reqwest::Client>>;
+    static CACHE: OnceLock<ClientCache> = OnceLock::new();
+
+    let timeout = opts.timeout.unwrap_or(Duration::from_secs(20));
+    let key = (
+        opts.dns_server.trim().to_owned(),
+        opts.proxy_addr.trim().to_owned(),
+        opts.proxy_port,
+        timeout.as_millis() as u64,
+    );
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(existing) = cache.lock().get(&key).cloned() {
+        return existing;
+    }
+
     let mut builder = reqwest::Client::builder()
-        .timeout(opts.timeout.unwrap_or(Duration::from_secs(20)))
-        .connect_timeout(Duration::from_secs(10));
-    if !opts.dns_server.trim().is_empty() {
+        .timeout(timeout)
+        .connect_timeout(Duration::from_secs(10))
+        .pool_max_idle_per_host(2);
+    if !key.0.is_empty() {
         builder = builder.dns_resolver(Arc::new(UdpDnsResolver {
-            dns_server: opts.dns_server.trim().to_owned(),
+            dns_server: key.0.clone(),
         }));
     }
-    if !opts.proxy_addr.is_empty() && opts.proxy_port > 0 {
-        let proxy_url = format!("socks5h://{}:{}", opts.proxy_addr, opts.proxy_port);
+    if !key.1.is_empty() && key.2 > 0 {
+        let proxy_url = format!("socks5h://{}:{}", key.1, key.2);
         if let Ok(proxy) = reqwest::Proxy::all(&proxy_url) {
             builder = builder.proxy(proxy);
         }
     }
-    builder.build().unwrap_or_else(|_| reqwest::Client::new())
+    let client = builder.build().unwrap_or_else(|_| reqwest::Client::new());
+    let mut g = cache.lock();
+    if g.len() >= 8 {
+        g.clear();
+    }
+    g.insert(key, client.clone());
+    client
 }
 
 /// Returns `true` if `ip` is loopback, private, link-local, or otherwise non-public

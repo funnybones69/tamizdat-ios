@@ -37,6 +37,7 @@ const PING_TIMEOUT_VKS_FIRST: Duration = Duration::from_secs(30);
 
 const PING_FAILED_THRESHOLD: i32 = 2;
 const REWIRE_THROTTLE: Duration = Duration::from_secs(15);
+const VKS_RECOVERY_THROTTLE: Duration = Duration::from_secs(30);
 const VKS_WARMUP_GRACE: Duration = Duration::from_secs(25);
 const ACTIVE_TRAFFIC_SKIP_REWIRE_BYTES: i64 = 1024;
 
@@ -244,14 +245,33 @@ impl PingProber {
         let cur_bytes = current_tunnel_bytes();
         let prev_bytes = self.last_tunnel_bytes.swap(cur_bytes, Ordering::Relaxed);
         let moved_bytes = cur_bytes.saturating_sub(prev_bytes);
-        if fails >= PING_FAILED_THRESHOLD && mode == UpstreamMode::Main {
+        if fails >= PING_FAILED_THRESHOLD {
             if moved_bytes >= ACTIVE_TRAFFIC_SKIP_REWIRE_BYTES {
                 append_log(
                     "info: ping probe missed while tunnel traffic is active — skipping auto-rewire",
                 );
-            } else {
+            } else if mode == UpstreamMode::Main {
                 self.maybe_request_rewire(on_rewire);
+            } else if mode == UpstreamMode::Vks {
+                self.maybe_recover_vks(upstream);
             }
+        }
+    }
+
+    fn maybe_recover_vks(&self, upstream: &SwitchableUpstream) {
+        let now_ns = now_unix_nanos();
+        let prev = self.last_rewire_req_nanos.load(Ordering::Relaxed);
+        let throttle_ns = VKS_RECOVERY_THROTTLE.as_nanos() as i64;
+        if prev > 0 && now_ns.saturating_sub(prev) < throttle_ns {
+            return;
+        }
+        if self
+            .last_rewire_req_nanos
+            .compare_exchange(prev, now_ns, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+            && upstream.recover_stalled_vks("vks ping consecutive timeouts")
+        {
+            self.consecutive_fails.store(0, Ordering::Relaxed);
         }
     }
 

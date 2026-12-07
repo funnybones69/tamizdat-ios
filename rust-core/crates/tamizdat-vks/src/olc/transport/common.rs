@@ -405,8 +405,17 @@ pub fn crc32c(data: &[u8]) -> u32 {
 pub const KCP_CONV_ID: u32 = 0xC0FF_EE01;
 pub const KCP_LEN_PREFIX: usize = 4;
 pub const KCP_MAX_MESSAGE: usize = 8 * 1024 * 1024;
+#[cfg(target_os = "ios")]
+pub const KCP_RCV_WND: u16 = 512;
+#[cfg(not(target_os = "ios"))]
 pub const KCP_RCV_WND: u16 = 2048;
+#[cfg(target_os = "ios")]
+pub const KCP_SND_WND: u16 = 512;
+#[cfg(not(target_os = "ios"))]
 pub const KCP_SND_WND: u16 = 1024;
+#[cfg(target_os = "ios")]
+pub const KCP_PACED_SND_WND: u16 = 256;
+#[cfg(not(target_os = "ios"))]
 pub const KCP_PACED_SND_WND: u16 = 512;
 
 /// Output sink passed into `kcp::Kcp::new_stream` that stamps the carrier's current epoch header
@@ -679,6 +688,20 @@ impl KcpLane {
             if let Some(h) = self.tick_handle.lock().take() {
                 h.abort();
             }
+            // Immediately release KCP reassembly & retransmit buffers even if an external
+            // `Arc<KcpLane>` reference lingers briefly during teardown.
+            let (dummy_tx, _) = mpsc::channel(1);
+            let empty_kcp = Kcp::new_stream(
+                KCP_CONV_ID,
+                KcpHeaderOutput {
+                    header: Arc::new(Mutex::new(Vec::new())),
+                    out_tx: dummy_tx,
+                },
+            );
+            let mut guard = self.inner.lock();
+            guard.kcp = empty_kcp;
+            guard.rx_stream.clear();
+            guard.rx_stream.shrink_to_fit();
         }
     }
 }

@@ -164,7 +164,14 @@ impl DcConnInner {
 
     fn close(&self) {
         if !self.closed.swap(true, Ordering::AcqRel) {
-            self.rbuf.lock().wake();
+            {
+                let mut rb = self.rbuf.lock();
+                rb.chunks.clear();
+                rb.chunks.shrink_to_fit();
+                rb.head_off = 0;
+                rb.wake();
+            }
+            let _ = self.on_write_err.lock().take();
             if let Some(cb) = self.on_close.lock().take() {
                 cb();
             }
@@ -346,6 +353,7 @@ struct DcDialEntry {
 struct DcSession {
     tr: parking_lot::RwLock<Option<Arc<dyn Transport>>>,
     dead: AtomicBool,
+    closed: AtomicBool,
     dead_notify: Notify,
     ever_healthy: AtomicBool,
     dials: Mutex<HashMap<[u8; DC_TAG_LEN], DcDialEntry>>,
@@ -357,6 +365,7 @@ impl DcSession {
         Arc::new(Self {
             tr: parking_lot::RwLock::new(None),
             dead: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
             dead_notify: Notify::new(),
             ever_healthy: AtomicBool::new(false),
             dials: Mutex::new(HashMap::new()),
@@ -378,8 +387,11 @@ impl DcSession {
     }
 
     fn close(&self) {
-        if !self.dead.swap(true, Ordering::AcqRel) {
-            self.dead_notify.notify_waiters();
+        self.dead.store(true, Ordering::Release);
+        self.dead_notify.notify_waiters();
+        // Gate teardown on `closed` (distinct from `dead`) so a prior `mark_dead()`
+        // never prevents `tr.close()`, `dials.drain()`, and `watch_stop` from running.
+        if !self.closed.swap(true, Ordering::AcqRel) {
             if let Some(tx) = self.watch_stop.lock().take() {
                 let _ = tx.send(true);
             }
@@ -457,6 +469,7 @@ fn evict_dc_session(key: &str, sess: &Arc<DcSession>) {
             g.remove(key);
         }
     }
+    dc_join_locks().lock().remove(key);
     // Also evict any matching SPEC_CACHE entry so subsequent dials re-query the beacon
     // instead of repeatedly returning a dead room URL.
     let mut parts = key.splitn(3, '\0');
@@ -480,6 +493,7 @@ fn evict_dc_session(key: &str, sess: &Arc<DcSession>) {
 pub fn shutdown_native_sessions() {
     DC_EPOCH.fetch_add(1, Ordering::AcqRel);
     let sessions: Vec<Arc<DcSession>> = dc_cache().lock().drain().map(|(_, s)| s).collect();
+    dc_join_locks().lock().clear();
     for s in sessions {
         s.close();
     }
@@ -569,17 +583,44 @@ async fn acquire_dc_session(cfg: &ClientConfig) -> anyhow::Result<Arc<DcSession>
     }
 
     let sess = join_dc_session(cfg, &key).await?;
-    let mut g = dc_cache().lock();
-    if DC_EPOCH.load(Ordering::Acquire) != epoch {
-        drop(g);
-        sess.close();
-        anyhow::bail!(
-            "native: session for {}/{} discarded: native path shut down during join",
-            cfg.config.provider,
-            cfg.config.room_url
-        );
+    let superseded: Vec<Arc<DcSession>> = {
+        let mut g = dc_cache().lock();
+        if DC_EPOCH.load(Ordering::Acquire) != epoch {
+            drop(g);
+            sess.close();
+            anyhow::bail!(
+                "native: session for {}/{} discarded: native path shut down during join",
+                cfg.config.provider,
+                cfg.config.room_url
+            );
+        }
+        // Evict any prior session for the same `(provider, short_id)` on a different
+        // room URL (e.g. beacon rotated rooms on reconnect) so old WebRTC PeerConnections
+        // never linger as zombies consuming ~10 MiB each.
+        let prefix = format!("{}\0", cfg.config.provider);
+        let suffix = format!("\0{}", cfg.short_id_hex);
+        let stale_keys: Vec<String> = g
+            .keys()
+            .filter(|k| *k != &key && k.starts_with(&prefix) && k.ends_with(&suffix))
+            .cloned()
+            .collect();
+        let mut old = Vec::with_capacity(stale_keys.len());
+        for sk in stale_keys {
+            if let Some(prev) = g.remove(&sk) {
+                old.push(prev);
+            }
+            dc_join_locks().lock().remove(&sk);
+        }
+        if let Some(prev) = g.insert(key, Arc::clone(&sess)) {
+            if !Arc::ptr_eq(&prev, &sess) {
+                old.push(prev);
+            }
+        }
+        old
+    };
+    for prev in superseded {
+        prev.close();
     }
-    g.insert(key, Arc::clone(&sess));
     Ok(sess)
 }
 
@@ -588,10 +629,12 @@ async fn join_dc_session(cfg: &ClientConfig, cache_key: &str) -> anyhow::Result<
     let tr_name = cfg.config.transport_name();
     let mut opts = cfg.config.transport_options();
 
-    let s_data = Arc::clone(&sess);
-    let s_peer = Arc::clone(&sess);
+    let s_data = Arc::downgrade(&sess);
+    let s_peer = Arc::downgrade(&sess);
     let mut on_peer_data: Option<transport::PeerDataCallback> = Some(Arc::new(move |pid, data| {
-        s_peer.handle_incoming(pid, data);
+        if let Some(s) = s_peer.upgrade() {
+            s.handle_incoming(pid, data);
+        }
     }));
 
     if auto_confirm_carrier(&tr_name) {
@@ -611,7 +654,9 @@ async fn join_dc_session(cfg: &ClientConfig, cache_key: &str) -> anyhow::Result<
         provider_token: cfg.config.provider_token.clone(),
         options: opts,
         on_data: Some(Arc::new(move |data| {
-            s_data.handle_incoming("broadcast", data);
+            if let Some(s) = s_data.upgrade() {
+                s.handle_incoming("broadcast", data);
+            }
         })),
         on_peer_data,
         engine_override: cfg.config.engine_override.clone(),
@@ -641,23 +686,31 @@ async fn join_dc_session(cfg: &ClientConfig, cache_key: &str) -> anyhow::Result<
     *sess.watch_stop.lock() = Some(stop_tx);
 
     let key_end = cache_key.to_owned();
-    let sess_end = Arc::clone(&sess);
+    let sess_end = Arc::downgrade(&sess);
     tr.set_ended_callback(Arc::new(move |_reason| {
-        evict_dc_session(&key_end, &sess_end);
+        if let Some(s) = sess_end.upgrade() {
+            evict_dc_session(&key_end, &s);
+        }
     }));
 
-    let sess_sr = Arc::clone(&sess);
-    tr.set_should_reconnect(Arc::new(move || !sess_sr.dead.load(Ordering::Acquire)));
+    let sess_sr = Arc::downgrade(&sess);
+    tr.set_should_reconnect(Arc::new(move || {
+        sess_sr
+            .upgrade()
+            .is_some_and(|s| !s.dead.load(Ordering::Acquire))
+    }));
 
     let tr_w = Arc::clone(&tr);
     let key_w = cache_key.to_owned();
-    let sess_w = Arc::clone(&sess);
+    let sess_w = Arc::downgrade(&sess);
     tokio::spawn(async move {
         tokio::select! {
             _ = tr_w.watch_connection() => {}
             _ = stop_rx.changed() => {}
         }
-        evict_dc_session(&key_w, &sess_w);
+        if let Some(s) = sess_w.upgrade() {
+            evict_dc_session(&key_w, &s);
+        }
     });
 
     Ok(sess)
@@ -731,13 +784,19 @@ async fn native_dial_room(
     rand::thread_rng().fill_bytes(&mut sid);
 
     let inner = DcConnInner::new(Some(Arc::clone(&tr)), sid, String::new());
-    let sess_err = Arc::clone(&sess);
+    let key_err = dc_key(cfg);
+    let sess_err = Arc::downgrade(&sess);
     *inner.on_write_err.lock() = Some(Arc::new(move |_err| {
-        sess_err.mark_dead();
+        if let Some(s) = sess_err.upgrade() {
+            s.mark_dead();
+            evict_dc_session(&key_err, &s);
+        }
     }));
-    let sess_rm = Arc::clone(&sess);
+    let sess_rm = Arc::downgrade(&sess);
     *inner.on_close.lock() = Some(Arc::new(move || {
-        sess_rm.remove(&sid);
+        if let Some(s) = sess_rm.upgrade() {
+            s.remove(&sid);
+        }
     }));
 
     let (peer_tx, mut peer_rx) = mpsc::channel::<String>(1);
@@ -1117,8 +1176,8 @@ pub async fn native_listen(
         authenticator,
     });
 
-    let l_data = Arc::clone(&inner);
-    let l_peer = Arc::clone(&inner);
+    let l_data = Arc::downgrade(&inner);
+    let l_peer = Arc::downgrade(&inner);
     let tcfg = TransportConfig {
         provider: cfg.provider.clone(),
         room_url: cfg.room_url.clone(),
@@ -1128,20 +1187,22 @@ pub async fn native_listen(
         provider_token: cfg.provider_token.clone(),
         options: cfg.transport_options(),
         on_data: Some(Arc::new(move |data| {
+            let Some(l) = l_data.upgrade() else { return };
             if data.len() >= 14 && &data[..10] == TMZD_HELLO {
                 let sid: [u8; 4] = data[10..14].try_into().expect("4");
-                l_data.handle_hello("", sid);
+                l.handle_hello("", sid);
                 return;
             }
-            l_data.route(data);
+            l.route(data);
         })),
         on_peer_data: Some(Arc::new(move |pid, data| {
+            let Some(l) = l_peer.upgrade() else { return };
             if data.len() >= 14 && &data[..10] == TMZD_HELLO {
                 let sid: [u8; 4] = data[10..14].try_into().expect("4");
-                l_peer.handle_hello(pid, sid);
+                l.handle_hello(pid, sid);
                 return;
             }
-            l_peer.route(data);
+            l.route(data);
         })),
         engine_override: cfg.engine_override.clone(),
         ..Default::default()
@@ -1154,9 +1215,11 @@ pub async fn native_listen(
         return Err(e);
     }
 
-    let l_end = Arc::clone(&inner);
+    let l_end = Arc::downgrade(&inner);
     tr.set_ended_callback(Arc::new(move |_reason| {
-        l_end.close();
+        if let Some(l) = l_end.upgrade() {
+            l.close();
+        }
     }));
 
     let l_sh = Arc::clone(&inner);
@@ -1237,5 +1300,126 @@ impl IdleTestListener {
 
     pub fn idle_expired(&self) -> bool {
         self.inner.idle_expired()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+
+    struct DummyTransport {
+        closed: AtomicBool,
+    }
+
+    impl DummyTransport {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                closed: AtomicBool::new(false),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl Transport for DummyTransport {
+        async fn connect(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn send(&self, _data: &[u8]) -> io::Result<()> {
+            Ok(())
+        }
+        fn close(&self) -> io::Result<()> {
+            self.closed.store(true, Ordering::Release);
+            Ok(())
+        }
+        fn set_reconnect_callback(&self, _cb: Arc<dyn Fn() + Send + Sync>) {}
+        fn set_should_reconnect(&self, _f: Arc<dyn Fn() -> bool + Send + Sync>) {}
+        fn set_ended_callback(&self, _cb: Arc<dyn Fn(String) + Send + Sync>) {}
+        async fn watch_connection(&self) {}
+        fn can_send(&self) -> bool {
+            !self.closed.load(Ordering::Acquire)
+        }
+        fn features(&self) -> crate::olc::transport::Features {
+            crate::olc::transport::Features::default()
+        }
+        fn reconnect(&self, _reason: &str) {}
+    }
+
+    #[test]
+    fn dc_session_close_still_closes_transport_after_mark_dead() {
+        let sess = DcSession::new();
+        let tr = DummyTransport::new();
+        *sess.tr.write() = Some(Arc::clone(&tr) as Arc<dyn Transport>);
+
+        let conn = DcConnInner::new(Some(Arc::clone(&tr) as Arc<dyn Transport>), [1, 2, 3, 4], String::new());
+        let weak_sess = Arc::downgrade(&sess);
+        *conn.on_write_err.lock() = Some(Arc::new(move |_| {
+            if let Some(s) = weak_sess.upgrade() {
+                s.mark_dead();
+            }
+        }));
+        sess.add(
+            [1, 2, 3, 4],
+            DcDialEntry {
+                conn: Arc::clone(&conn),
+                notify: Arc::new(|_| {}),
+            },
+        );
+
+        // Regression test: previously `mark_dead()` set `dead=true` which caused `close()`
+        // to skip `tr.close()` and leak the entire WebRTC/Goolom session forever.
+        sess.mark_dead();
+        assert!(!tr.closed.load(Ordering::Acquire));
+
+        sess.close();
+        assert!(tr.closed.load(Ordering::Acquire), "transport must be closed even after mark_dead");
+        assert!(conn.is_closed(), "child DcConn must be closed");
+        assert!(sess.tr.read().is_none(), "transport slot must be cleared");
+        assert!(conn.on_write_err.lock().is_none(), "on_write_err callback must be cleared");
+    }
+
+    #[test]
+    fn dc_cache_eviction_and_shutdown_drop_sessions_without_cycles() {
+        let sess1 = DcSession::new();
+        let tr1 = DummyTransport::new();
+        *sess1.tr.write() = Some(Arc::clone(&tr1) as Arc<dyn Transport>);
+
+        let key1 = "telemost\0https://telemost.yandex.ru/j/room-old\0deadbeef01020304".to_owned();
+        let weak1 = Arc::downgrade(&sess1);
+        dc_cache().lock().insert(key1.clone(), sess1);
+
+        // Simulate `acquire_dc_session` superseding an old room for the same (provider, short_id).
+        let key2 = "telemost\0https://telemost.yandex.ru/j/room-new\0deadbeef01020304".to_owned();
+        let sess2 = DcSession::new();
+        let tr2 = DummyTransport::new();
+        *sess2.tr.write() = Some(Arc::clone(&tr2) as Arc<dyn Transport>);
+
+        let old: Vec<Arc<DcSession>> = {
+            let mut g = dc_cache().lock();
+            let prefix = "telemost\0";
+            let suffix = "\0deadbeef01020304";
+            let stale: Vec<String> = g
+                .keys()
+                .filter(|k| *k != &key2 && k.starts_with(prefix) && k.ends_with(suffix))
+                .cloned()
+                .collect();
+            let mut evicted = Vec::new();
+            for sk in stale {
+                if let Some(p) = g.remove(&sk) {
+                    evicted.push(p);
+                }
+            }
+            g.insert(key2.clone(), sess2);
+            evicted
+        };
+        for p in old {
+            p.close();
+        }
+
+        assert!(tr1.closed.load(Ordering::Acquire), "superseded room transport must be closed");
+        assert!(weak1.upgrade().is_none(), "superseded DcSession must have zero lingering strong refs");
+
+        shutdown_native_sessions();
+        assert!(tr2.closed.load(Ordering::Acquire));
     }
 }
